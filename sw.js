@@ -4,7 +4,7 @@
 
    CACHE must change on every release. If it does not, browsers keep serving
    the old index.html and the release is invisible. */
-const CACHE = 'minimanager-v085';
+const CACHE = 'minimanager-v086';
 const SHELL = ['./', './index.html'];
 
 self.addEventListener('install', e => {
@@ -32,14 +32,26 @@ self.addEventListener('fetch', e => {
   if (url.origin !== self.location.origin) return;
 
   if (req.mode === 'navigate'){
+    /* v086: only the app's own address. A mistyped one is not the app, and used to
+       replace the stored copy with a "not found" page. */
+    const home = new URL('./', self.location.href).pathname;
+    if (url.pathname !== home && url.pathname !== home + 'index.html') return;
     e.respondWith((async () => {
-      try {
+      const cached = await caches.match('./index.html');
+      const net = (async () => {
         const fresh = await fetch(req);
+        /* a server error or a hotel sign-in page is never kept as the app */
+        if (!fresh.ok || fresh.redirected) return cached || fresh;
         const c = await caches.open(CACHE);
-        c.put('./index.html', fresh.clone());
+        await c.put('./index.html', fresh.clone());
         return fresh;
+      })();
+      try {
+        if (!cached) return await net;
+        /* three seconds, then the stored copy; a late answer is kept for next time */
+        e.waitUntil(net.catch(() => {}));
+        return await Promise.race([net, new Promise(ok => setTimeout(() => ok(cached), 3000))]);
       } catch (err){
-        const cached = await caches.match('./index.html');
         if (cached) return cached;
         return new Response(
           '<!doctype html><meta charset=utf-8><title>Offline</title>' +
