@@ -1,7 +1,7 @@
 {
   "name": "MiniManager",
   "short_name": "MiniManager",
-  "description": "Track your miniatures, paints and recipes.",
+  "description": "A workbench for miniature painters. Track your miniatures, paints and recipes.",
   "id": "/",
   "start_url": "/",
   "scope": "/",

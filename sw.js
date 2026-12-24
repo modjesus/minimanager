@@ -4,7 +4,10 @@
 
    CACHE must change on every release. If it does not, browsers keep serving
    the old index.html and the release is invisible. */
-const CACHE = 'minimanager-v088';
+const CACHE = 'minimanager-v089';
+/* v089: the tools for your own miniature (18 MB) stay put from one release to the next.
+   Change this name only when the files in own/ change. */
+const OWN = 'mm-own-1';
 const SHELL = ['./', './index.html'];
 
 self.addEventListener('install', e => {
@@ -20,7 +23,7 @@ self.addEventListener('install', e => {
 self.addEventListener('activate', e => {
   e.waitUntil((async () => {
     const keys = await caches.keys();
-    await Promise.all(keys.filter(k => k !== CACHE).map(k => caches.delete(k)));
+    await Promise.all(keys.filter(k => k !== CACHE && k !== OWN).map(k => caches.delete(k)));
     await self.clients.claim();
   })());
 });
@@ -69,8 +72,8 @@ self.addEventListener('fetch', e => {
     if (hit) return hit;
     const res = await fetch(req);
     if (res && res.ok && res.type === 'basic'){
-      const c = await caches.open(CACHE);
-      c.put(req, res.clone());
+      const c = await caches.open(/\/own\//.test(url.pathname) ? OWN : CACHE);
+      c.put(req, res.clone()).catch(() => {});
     }
     return res;
   })());
