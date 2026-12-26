@@ -2,7 +2,7 @@
    Runs in the background on the device itself. Nothing is sent anywhere.
    It runs twice over, to stay small: one copy takes the long heavy look at the picture and is
    then closed for good; a second, light one is handed the result and does everything after. */
-importScripts('ort.wasm.min.js', 'parts.js', 'base.js');
+importScripts('ort.wasm.min.js', 'parts.js', 'base.js?92');   /* the number changes when that file does, so a phone never keeps the old one */
 const FILES = { ort:['ort.wasm.gz', 3799585], cut:['cut.bin.gz', 2142723], enc:['enc.bin.gz', 8774928], dec:['dec.bin.gz', 3712961] };
 const say = (id, m, t) => postMessage(Object.assign({ id }, m), t || []);
 const raw = {}, ses = {};
@@ -307,7 +307,12 @@ async function alone(){
 /* which sides it runs off, where there was more photo to see */
 function tight(){ const w = J.cw, h = J.ch, c = [0, 0, 0, 0], on = i => J.cut[i] > .5 ? 1 : 0; for (let y = 0; y < h; y++){ c[0] += on(y * w + 1); c[2] += on(y * w + w - 2); } for (let x = 0; x < w; x++){ c[1] += on(w + x); c[3] += on((h - 2) * w + x); } return c.map((v, k) => v > 5 && !J.edge[k]); }
 function wider(){ const t = tight(); if (!t.some(Boolean)) return null; const c = J.crop, d = Math.round(Math.max(c.w, c.h) * .38), W = J.size[0], H = J.size[1], x = t[0] ? Math.max(0, c.x - d) : c.x, y = t[1] ? Math.max(0, c.y - d) : c.y, X = t[2] ? Math.min(W, c.x + c.w + d) : c.x + c.w, Y = t[3] ? Math.min(H, c.y + c.h + d) : c.y + c.h; return { x:x + J.off[0], y:y + J.off[1], w:X - x, h:Y - y }; }
-const result = () => ({ w:J.cw, h:J.ch, crop:{ x:J.crop.x + J.off[0], y:J.crop.y + J.off[1], w:J.crop.w, h:J.crop.h }, cut:bytes(J.cut), edge:J.edge.map(v => v ? 1 : 0), wider:wider(), check:J.check, dbg:Object.assign({ times:times.join(', '), shot:J.shot }, J.dbg) });
+/* the photo stops part way down the base: where the rest of it would be. Looked for once for each cut-out, at half size to be quick */
+function ringSelf(){
+  if (!J.edge[3]) return null; const w = J.cw >> 1, h = J.ch >> 1, m = resize(J.cut, J.cw, J.ch, 1, w, h), g = resize(grey(), J.cw, J.ch, 1, w, h), R = cutOffBase(m, w, h, g, 1); J.dbg.self = R && [R.s, R.hit, R.seen, R.sides[0], R.sides[1], R.a / h].map(v => +v.toFixed(2)); if (!R || !ringSure(R)) return null;
+  return { cx:R.cx * 2, cy:R.cy * 2, a:R.a * 2, b:R.b * 2, h:R.h * 2, t:0, cut:1 };
+}
+const result = () => ({ ring:ringSelf(), w:J.cw, h:J.ch, crop:{ x:J.crop.x + J.off[0], y:J.crop.y + J.off[1], w:J.crop.w, h:J.crop.h }, cut:bytes(J.cut), edge:J.edge.map(v => v ? 1 : 0), wider:wider(), check:J.check, dbg:Object.assign({ times:times.join(', '), shot:J.shot }, J.dbg) });
 
 /* ----- rubbing and tapping ----- */
 /* R is what is being shaped now: a part, or the cut-out itself.
@@ -382,13 +387,37 @@ const placed = () => { const G = J.geo; return m => { const u = resize(m, J.cw, 
 function onMap(m){ const G = J.geo, e = placed()(m), o = new Uint8Array(OW * OH); for (let y = 0; y < G.H; y++) for (let x = 0; x < G.W; x++) if (e[y * G.W + x] > .5) o[(y + G.oy) * OW + x + G.ox] = 1; return o; }
 /* and back to working size */
 function offMap(m){ const G = J.geo, f = Float32Array.from(m); const a = resize(f, OW, OH, 1, Math.round(G.bw), Math.round(G.bh), G.ox, G.oy, G.W, G.H), o = new Float32Array(J.cw * J.ch), X = Math.round(G.x0), Y = Math.round(G.y0), W = Math.round(G.bw), H = Math.round(G.bh); for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (y + Y < J.ch && x + X < J.cw) o[(y + Y) * J.cw + x + X] = a[y * W + x]; return o; }
+/* ----- the ring: where the whole base is -----
+   at: a place on the base. The finder says which shape is there, and the ring is laid on it */
+async function ringFrom(at){
+  const w = J.cw, h = J.ch, g = grey(), end = J.edge[3] ? h - 1 : h; let best = null; J.dbg.ring = []; for (const q of await ask([[at[0], at[1], 1]])){ let n = 0; for (const v of q.z) if (v > 0) n++; if (n < 90 || n > w * h / 16 * .7) continue;
+    const m = up(q.z).map(v => sig(v)), R = ringOn(m, w, h, g, end, J.cut); if (!R) continue; J.dbg.ring.push([n, +q.q.toFixed(2), +R.same.toFixed(2), +R.hit.toFixed(2)]); const v = R.same + .25 * R.hit + .15 * q.q; if (!best || v > best.v) best = Object.assign(R, { v }); }
+  return best && best.same > .55 ? best : null;
+}
+/* what is outside the ring and belongs to a handle or a stand goes. Below the widest line that is everything; above it the finder says what is miniature */
+async function offHandle(R){
+  const w = J.cw, h = J.ch, at = ringAt(R), c = Math.cos(R.t), s = Math.sin(R.t), put = (u, v) => [R.cx + u * c - v * s, R.cy + u * s + v * c], cut = J.cut, S = Float32Array.from(cut), low = new Uint8Array(w * h); let n = 0, all = 0;
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++){ const i = y * w + x; if (cut[i] < .02) continue; all++; const d = at(x, y)[0]; if (d < 1) continue; const v = -(x - R.cx) * s + (y - R.cy) * c; if (v > -R.h * .5){ low[i] = 1; if (cut[i] > .5) n++; } }
+  if (n < all * .004) return { cut:S, off:0 };
+  /* places on the handle, places on the base and places on the miniature */
+  const D = outlineMap(low, w, h), P = [], far = []; for (let y = 4; y < h; y += 8) for (let x = 4; x < w; x += 8){ const d = D[y * w + x]; if (d > 5) far.push([Math.min(d, 26), x, y]); } far.sort((p, q) => q[0] - p[0]); for (const [d, x, y] of far){ if (P.length > 5) break; if (P.every(p => Math.hypot(p[0] - x, p[1] - y) > R.a * .55)) P.push([x, y, 0]); }
+  const top = []; for (const u of [-.55, 0, .55]){ const [x, y] = put(u * R.a, -R.h * .5 + R.b * .6); if (y < h && y > 0) top.push([x, y, 1]); }
+  const I = new Float32Array(w * h); for (let i = 0; i < I.length; i++){ const y = i / w | 0; if (cut[i] > .5 && !low[i] && y < R.cy - R.h - R.b * 1.15) I[i] = 1; } const U = outlineMap(I, w, h), body = []; { const L = []; for (let y = 4; y < h; y += 8) for (let x = 4; x < w; x += 8){ const d = U[y * w + x]; if (d > 4) L.push([d, x, y]); } L.sort((p, q) => q[0] - p[0]); for (const [d, x, y] of L){ if (body.length > 3) break; if (body.every(p => Math.hypot(p[0] - x, p[1] - y) > R.a * .5)) body.push([x, y, 1]); } }
+  const M = (await ask(body.concat(top, P)))[0], fig = crisp(M.z); J.dbg.off = [body.length, top.length, P.length, +M.q.toFixed(2)];
+  /* only the bits that hang on to what has gone, beside the ring: a sword or a cloak further out is left alone */
+  const beside = new Uint8Array(w * h); for (let i = 0; i < beside.length; i++) if (cut[i] > .3 && !low[i]){ const x = i % w, y = (i - x) / w, d = at(x, y)[0]; if (d > 0 && fig[i] < .5 && y > R.cy - R.h - R.b * 2 - R.a * .5) beside[i] = 1; }
+  const j = new Uint8Array(w * h); for (let i = 0; i < j.length; i++) j[i] = beside[i] || low[i]; const B = blobs(j, w, h), ok = new Set(); for (let i = 0; i < j.length; i++) if (low[i]) ok.add(B.L[i]); for (let i = 0; i < j.length; i++) if (j[i] && ok.has(B.L[i])) S[i] = 0;
+  /* and the crumbs left between the ring and what has gone */
+  { const o = new Uint8Array(w * h); for (let i = 0; i < o.length; i++) if (S[i] > .1){ const x = i % w; if (at(x, (i - x) / w)[0] > .5) o[i] = 1; } const C = blobs(o, w, h), by = new Set(); for (let i = w + 1; i < o.length - w - 1; i++) if (C.L[i] && (low[i - 2] || low[i + 2] || low[i + w] || low[i - w])) by.add(C.L[i]); for (let i = 0; i < o.length; i++) if (by.has(C.L[i]) && C.B[C.L[i]].n < all * .025) S[i] = 0; }
+  return { cut:tidy(S), off:+(n / all).toFixed(3) };
+}
 /* one picture: green = light, blue = outline. (red = part, filled in later) */
-function bake(){
+function bake(ring){
   const w = J.cw, h = J.ch, cut = J.cut; let x0 = w, x1 = 0, y0 = h, y1 = 0; for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (cut[y * w + x] > .3){ if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } if (x1 - x0 < 12 || y1 - y0 < 12) throw new Error('nothing');
-  x0 = Math.max(0, x0 - 2); y0 = Math.max(0, y0 - 2); x1 = Math.min(w, x1 + 3); y1 = Math.min(h, y1 + 3); const bw = x1 - x0, bh = y1 - y0, k = Math.min(992 / bw, 1504 / bh), W = Math.round(bw * k), H = Math.round(bh * k), n = W * H, ox = OW - W >> 1, oy = OH - H >> 1;
+  x0 = Math.max(0, x0 - 2); y0 = Math.max(0, y0 - 2); x1 = Math.min(w, x1 + 3); y1 = Math.min(h, y1 + 3); /* the base may carry on below the photo */ if (ring){ y1 = Math.max(y1, Math.ceil(ring.cy + Math.hypot(ring.a * Math.sin(ring.t || 0), ring.b * Math.cos(ring.t || 0))) + 3); x0 = Math.max(0, Math.min(x0, Math.floor(ring.cx - ring.a) - 2)); x1 = Math.min(w, Math.max(x1, Math.ceil(ring.cx + ring.a) + 3)); } const bw = x1 - x0, bh = y1 - y0, k = Math.min(992 / bw, 1504 / bh), W = Math.round(bw * k), H = Math.round(bh * k), n = W * H, ox = OW - W >> 1, oy = OH - H >> 1;
   /* the photo itself, as sharp as it was taken */
   const q = J.src, pic = resize(q.rgba, q.w, q.h, 4, W, H, q.x + x0 / J.k, q.y + y0 / J.k, bw / J.k, bh / J.k), g = new Float32Array(n); for (let i = 0; i < n; i++) g[i] = (.299 * pic[i * 4] + .587 * pic[i * 4 + 1] + .114 * pic[i * 4 + 2]) / 255;
-  J.gm = g; J.geo = { x0, y0, bw, bh, k, W, H, ox, oy }; const al = placed()(cut);
+  J.gm = g; J.geo = { x0, y0, bw, bh, k, W, H, ox, oy }; const al = placed()(cut); if (y1 > h) al.fill(0, Math.max(0, Math.floor((h - y0) * H / bh - 1.5)) * W);   /* nothing is known below the photo */
   /* the light: how bright the primer is there, whatever colour the primer is */
   const L = new Float32Array(n), sure = new Float32Array(n), c = [0, 0, 0], at8 = v => lin[Math.min(255, Math.max(0, Math.round(v)))]; for (let i = 0; i < n; i++) if (al[i] > .97) for (let j = 0; j < 3; j++) c[j] += at8(pic[i * 4 + j]); const len = Math.hypot(...c) || 1;
   for (let i = 0; i < n; i++) L[i] = Math.max(0, (at8(pic[i * 4]) * c[0] + at8(pic[i * 4 + 1]) * c[1] + at8(pic[i * 4 + 2]) * c[2]) / len);
@@ -403,7 +432,7 @@ function bake(){
   const lo = at(.01) ** 2 * .55, hi = Math.max(lo + .004, at(.93) ** 2), mid = Math.max(.02, (at(.5) ** 2 - lo) / (hi - lo || 1)), gam = Math.min(1.25, Math.max(.42, Math.log(.52) / Math.log(Math.min(.95, mid))));
   const res = new Uint8ClampedArray(OW * OH * 4), enc = v => 255 * (v <= .0031308 ? 12.92 * v : 1.055 * Math.pow(v, 1 / 2.4) - .055); for (let i = 3; i < res.length; i += 4) res[i] = 255;
   for (let y = 0; y < H; y++) for (let x = 0; x < W; x++){ const i = y * W + x, o = ((y + oy) * OW + x + ox) * 4; if (al[i] < .02) continue; res[o] = 8; res[o + 1] = enc(Math.min(1, Math.pow(Math.max(0, (u[i] * u[i] - lo) / (hi - lo || 1)), gam) / 1.55)); res[o + 2] = al[i] * 255; }
-  let mended = 0; try { mended = mendBases(res, OW, OH); } catch (x){}   /* a finger over the edge of the base */
+  let mended = 0; try { if (ring){ const k = W / bw; mended = fillRing(res, OW, OH, { cx:(ring.cx - x0) * k + ox, cy:(ring.cy - y0) * k + oy, a:ring.a * k, b:ring.b * k, h:ring.h * k, t:ring.t || 0 }) ? 1 : 0; } else mended = mendBases(res, OW, OH); } catch (x){}   /* the base, whole: from its ring, or a finger over its edge */
   J.src = J.pic = null; R = null; return { pic:res, geo:J.geo, mended, dbg:{ noise, calm, gam, mid, qs:[.01, .1, .25, .5, .75, .93, .99].map(f => +(at(f) ** 2).toFixed(4)) } };
 }
 /* a miniature made earlier, opened again to change its parts. pic: the picture above */
@@ -456,7 +485,10 @@ function paintedAlready(col, w, h, M){
 /* where it ended up in the Studio's picture, and its last outline */
 function place(a, quiet){ const z = Z; if (!z) return; z.geo = a.geo; z.cut = a.cut; for (const k of z.A){ delete k.a; delete k.s; } const G = z.geo, [w, h] = mapSize(G.bw, G.bh), c = Float32Array.from(z.cut); z.Q = [w, h]; z.S = Uint8Array.from(resize(c, z.cw, z.ch, 1, w, h, G.x0, G.y0, G.bw, G.bh), v => v > 127 ? 1 : 0); z.al = a.al || z.al;
   const p = resize(z.rgba, z.w, z.h, 4, G.W, G.H, G.x0 / z.k, G.y0 / z.k, G.bw / z.k, G.bh / z.k), g = new Float32Array(G.W * G.H); z.E = null; for (let c = 0; c < 3; c++){ for (let i = 0; i < g.length; i++) g[i] = p[i * 4 + c] / 255; const e = edgeMap(g, G.W, G.H); if (!z.E) z.E = e; else for (let i = 0; i < e.length; i++) if (e[i] > z.E[i]) z.E[i] = e[i]; if (a.grey) break; } z.col = null; if (!a.grey){ const w = G.W >> 1, h = G.H >> 1, q = resize(p, G.W, G.H, 4, w, h); z.col = new Float32Array(w * h * 3); for (let i = 0; i < w * h; i++) for (let c = 0; c < 3; c++) z.col[i * 3 + c] = lin[Math.max(0, Math.min(255, Math.round(q[i * 4 + c])))]; } if (!quiet && z.set) tell(); }
-function tell(){ const z = Z; if (!z.geo || !z.A.length) return; const t = performance.now(), G = z.geo, r = piecesOf(z.A, { x:G.x0, y:G.y0, w:G.bw, h:G.bh }, z.S, z.Q[0], z.Q[1], z.E, G.W, G.H, i => z.al[(((i / G.W | 0) + G.oy) * OW + i % G.W + G.ox)] > 0), o = new Uint8Array(OW * OH); for (let y = 0; y < G.H; y++) o.set(r.map.subarray(y * G.W, y * G.W + G.W), (y + G.oy) * OW + G.ox); let old = 0; if (z.done && z.col){ const w = G.W >> 1, h = G.H >> 1, m = new Uint8Array(w * h); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) m[y * w + x] = r.map[y * 2 * G.W + x * 2]; old = paintedAlready(z.col, w, h, m); z.log.push('colour jump ' + (paintedAlready.v || 0).toFixed(3)); } postMessage({ stage:'pieces', old, map:o, n:r.n, groups:r.groups, part:z.part(), done:z.done ? 1 : 0, ms:Math.round(performance.now() - t) }, [o.buffer]); }
+function tell(){ const z = Z; if (!z.geo || !z.A.length) return; const t = performance.now(), G = z.geo, r = piecesOf(z.A, { x:G.x0, y:G.y0, w:G.bw, h:G.bh }, z.S, z.Q[0], z.Q[1], z.E, G.W, G.H, i => z.al[(((i / G.W | 0) + G.oy) * OW + i % G.W + G.ox)] > 0), o = new Uint8Array(OW * OH); for (let y = 0; y < G.H; y++) o.set(r.map.subarray(y * G.W, y * G.W + G.W), (y + G.oy) * OW + G.ox);
+  /* what was drawn in below the photo belongs with the base it carries on from */
+  { const end = Math.floor((z.ch - G.y0) * G.H / G.bh) + G.oy - 4; if (G.y0 + G.bh > z.ch + 2 && end > 12){ const n = new Map(); for (let y = end - 10; y < end; y++) for (let x = 0; x < OW; x++){ const v = o[y * OW + x]; if (v) n.set(v, (n.get(v) || 0) + 1); } const top = [...n].sort((p, q) => q[1] - p[1])[0]; if (top) for (let i = end * OW; i < o.length; i++) o[i] = z.al[i] > 0 ? top[0] : 0; } }
+  let old = 0; if (z.done && z.col){ const w = G.W >> 1, h = G.H >> 1, m = new Uint8Array(w * h); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) m[y * w + x] = r.map[y * 2 * G.W + x * 2]; old = paintedAlready(z.col, w, h, m); z.log.push('colour jump ' + (paintedAlready.v || 0).toFixed(3)); } postMessage({ stage:'pieces', old, map:o, n:r.n, groups:r.groups, part:z.part(), done:z.done ? 1 : 0, ms:Math.round(performance.now() - t) }, [o.buffer]); }
 
 const bufs = o => [...new Set(Object.values(o).concat(Object.values(o.src || {})).filter(v => v && v.buffer).map(v => v.buffer))];
 /* one thing at a time, in the order asked. (To stop, the page closes this copy.) */
@@ -473,8 +505,10 @@ async function work({ id, do:what, a }){
     if (what === 'one'){ const r = await one(a.at); return say(id, { ok:1, r }, [r.cut.buffer]); }
     if (what === 'share'){ const r = share(); return say(id, { ok:1, r }, bufs(r)); }
     if (what === 'crease'){ const r = splitPiece(a); return say(id, { ok:1, r }, r ? [r.map.buffer] : []); }
+    /* the ring: laid where the base was tapped (at), or where it has been dragged to (ring). cut: the cut-out as it was before any ring */
+    if (what === 'ring'){ if (a.cut) J.cut = Float32Array.from(a.cut, v => v / 255); const R = a.ring || await ringFrom(a.at); if (!R) return say(id, { ok:1, r:null }); const o = a.keep ? { cut:J.cut, off:0 } : await offHandle(R); J.cut = o.cut; return say(id, { ok:1, r:{ ring:{ cx:R.cx, cy:R.cy, a:R.a, b:R.b, h:R.h, t:R.t }, cut:bytes(o.cut), off:o.off, dbg:J.dbg } }); }
     if (what === 'drop'){ R = null; return say(id, { ok:1 }); }
     if (what === 'cut'){ J.cut = Float32Array.from(a.mask, v => v / 255); return say(id, { ok:1 }); }
-    if (what === 'bake'){ const r = bake(); return say(id, { ok:1, r }, [r.pic.buffer]); }
+    if (what === 'bake'){ const r = bake(a && a.ring); return say(id, { ok:1, r }, [r.pic.buffer]); }
   } catch (x){ say(id, { err:/nothing|offline/.test(x.message) ? x.message : 'failed', why:String(x && x.stack || x).slice(0, 400) }); }
 }
