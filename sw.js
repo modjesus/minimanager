@@ -4,7 +4,7 @@
 
    CACHE must change on every release. If it does not, browsers keep serving
    the old index.html and the release is invisible. */
-const CACHE = 'minimanager-v092';
+const CACHE = 'minimanager-v094';
 /* v089: the tools for your own miniature (18 MB) stay put from one release to the next.
    Change this name only when the big files in own/ change. The small ones (engine.js, base.js)
    carry a number after their name instead. */

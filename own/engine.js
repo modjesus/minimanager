@@ -389,10 +389,21 @@ function onMap(m){ const G = J.geo, e = placed()(m), o = new Uint8Array(OW * OH)
 function offMap(m){ const G = J.geo, f = Float32Array.from(m); const a = resize(f, OW, OH, 1, Math.round(G.bw), Math.round(G.bh), G.ox, G.oy, G.W, G.H), o = new Float32Array(J.cw * J.ch), X = Math.round(G.x0), Y = Math.round(G.y0), W = Math.round(G.bw), H = Math.round(G.bh); for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) if (y + Y < J.ch && x + X < J.cw) o[(y + Y) * J.cw + x + X] = a[y * W + x]; return o; }
 /* ----- the ring: where the whole base is -----
    at: a place on the base. The finder says which shape is there, and the ring is laid on it */
-async function ringFrom(at){
-  const w = J.cw, h = J.ch, g = grey(), end = J.edge[3] ? h - 1 : h; let best = null; J.dbg.ring = []; for (const q of await ask([[at[0], at[1], 1]])){ let n = 0; for (const v of q.z) if (v > 0) n++; if (n < 90 || n > w * h / 16 * .7) continue;
-    const m = up(q.z).map(v => sig(v)), R = ringOn(m, w, h, g, end, J.cut); if (!R) continue; J.dbg.ring.push([n, +q.q.toFixed(2), +R.same.toFixed(2), +R.hit.toFixed(2)]); const v = R.same + .25 * R.hit + .15 * q.q; if (!best || v > best.v) best = Object.assign(R, { v }); }
+/* half: at half the size, for when nobody has asked and it should not hold anything up. seen: answers already tried */
+async function ringFrom(at, half, seen){
+  const f = half ? 2 : 1, w = Math.ceil(J.cw / f), h = Math.ceil(J.ch / f), fit = a => f === 1 ? a : resize(a, J.cw, J.ch, 1, w, h), g = half ? half.g || (half.g = fit(grey())) : grey(), cut = half ? half.cut || (half.cut = fit(J.cut)) : J.cut, end = J.edge[3] ? h - 1 : h; let best = null; J.dbg.ring = []; for (const q of await ask([[at[0], at[1], 1]])){ let n = 0; for (const v of q.z) if (v > 0) n++; if (n < 90 || n > J.cw * J.ch / 16 * .7) continue; if (seen){ const b = Uint8Array.from(q.z, v => v > 0 ? 1 : 0); if (seen.some(s => { let i = 0, u = 0; for (let k = 0; k < b.length; k++){ i += s[k] & b[k]; u += s[k] | b[k]; } return i / u > .93; })) continue; seen.push(b); }
+    const m = fit(up(q.z).map(v => sig(v))), R = ringOn(m, w, h, g, end, cut); if (!R) continue; for (const k of ['cx', 'cy', 'a', 'b', 'h']) R[k] *= f; J.dbg.ring.push([n, +q.q.toFixed(2), +R.same.toFixed(2), +R.hit.toFixed(2)]); const v = R.same + .25 * R.hit + .15 * q.q; if (!best || v > best.v) best = Object.assign(R, { v, z:q.z }); }
   return best && best.same > .55 ? best : null;
+}
+/* the base without being asked: a few places along the foot of the cut-out, and the surest answer. mask: which dots the finder calls base */
+async function baseSelf(){
+  const w = J.cw, h = J.ch, on = (x, y) => J.cut[y * w + x] > .5; let x0 = w, x1 = 0, y0 = h, y1 = 0; for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (on(x, y)){ if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } if (y1 - y0 < 40) return null;
+  const P = [], H = y1 - y0; for (const f of [.035, .09]){ const y = Math.round(y1 - H * f), L = []; let s = -1; for (let x = x0; x <= x1 + 1; x++){ const q = x <= x1 && on(x, y); if (q && s < 0) s = x; if (!q && s >= 0){ L.push([x - s, s]); s = -1; } } L.sort((a, b) => b[0] - a[0]); if (!L.length) continue; const [n, q] = L[0]; P.push([q + n / 2, y]); if (f > .05 && n > H * .2) P.push([q + n * .2, y], [q + n * .8, y]); }
+  let best = null; const said = [], half = {}, seen = []; for (const p of P){ const R = await ringFrom(p, half, seen); if (!R) continue; said.push([p.map(Math.round), +R.same.toFixed(2), +R.hit.toFixed(2)]); if (!best || R.v > best.v) best = R; if (best.same > .955) break; }
+  if (!best) return null; const m = bytes(up(best.z).map(v => sig(v))), at = ringAt(best), sk = J.skin || skinMap(); let both = 0, any = 0, gone = 0, skin = 0, ring = 0;
+  /* the same again, but only where something can be seen: a finger over the edge is not held against it. gone: how much of the ring is hidden, and how much of that is skin */
+  for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2){ const i = y * w + x, q = at(x, y), r = q[0] < 0; if (r) ring++; if (J.cut[i] > .5){ const p = m[i] > 127; if (r && !p && q[1] < 0) continue; if (p && r) both++; if (p || r) any++; } else if (r){ gone++; if (sk[i] > .5) skin++; } }
+  return { like:both / Math.max(1, any), gone:gone / Math.max(1, ring), skin:skin / Math.max(1, gone), ring:{ cx:best.cx, cy:best.cy, a:best.a, b:best.b, h:best.h, t:best.t }, same:best.same, hit:best.hit, sides:best.sides, s:best.s, mask:m, said };
 }
 /* what is outside the ring and belongs to a handle or a stand goes. Below the widest line that is everything; above it the finder says what is miniature */
 async function offHandle(R){
@@ -507,6 +518,7 @@ async function work({ id, do:what, a }){
     if (what === 'crease'){ const r = splitPiece(a); return say(id, { ok:1, r }, r ? [r.map.buffer] : []); }
     /* the ring: laid where the base was tapped (at), or where it has been dragged to (ring). cut: the cut-out as it was before any ring */
     if (what === 'ring'){ if (a.cut) J.cut = Float32Array.from(a.cut, v => v / 255); const R = a.ring || await ringFrom(a.at); if (!R) return say(id, { ok:1, r:null }); const o = a.keep ? { cut:J.cut, off:0 } : await offHandle(R); J.cut = o.cut; return say(id, { ok:1, r:{ ring:{ cx:R.cx, cy:R.cy, a:R.a, b:R.b, h:R.h, t:R.t }, cut:bytes(o.cut), off:o.off, dbg:J.dbg } }); }
+    if (what === 'base'){ const r = await baseSelf(); return say(id, { ok:1, r }, r ? [r.mask.buffer] : []); }
     if (what === 'drop'){ R = null; return say(id, { ok:1 }); }
     if (what === 'cut'){ J.cut = Float32Array.from(a.mask, v => v / 255); return say(id, { ok:1 }); }
     if (what === 'bake'){ const r = bake(a && a.ring); return say(id, { ok:1, r }, [r.pic.buffer]); }
