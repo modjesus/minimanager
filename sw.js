@@ -4,12 +4,13 @@
 
    CACHE must change on every release. If it does not, browsers keep serving
    the old index.html and the release is invisible. */
-const CACHE = 'minimanager-v094';
+const CACHE = 'minimanager-v094-front';
 /* v089: the tools for your own miniature (18 MB) stay put from one release to the next.
    Change this name only when the big files in own/ change. The small ones (engine.js, base.js)
    carry a number after their name instead. */
 const OWN = 'mm-own-1';
-const SHELL = ['./', './index.html'];
+/* the front page and the app. Both open with no signal */
+const SHELL = ['/', '/app/'];
 
 self.addEventListener('install', e => {
   e.waitUntil((async () => {
@@ -38,16 +39,16 @@ self.addEventListener('fetch', e => {
   if (req.mode === 'navigate'){
     /* v086: only the app's own address. A mistyped one is not the app, and used to
        replace the stored copy with a "not found" page. */
-    const home = new URL('./', self.location.href).pathname;
-    if (url.pathname !== home && url.pathname !== home + 'index.html') return;
+    const page = { '/':'/', '/index.html':'/', '/app/':'/app/', '/app':'/app/', '/app/index.html':'/app/' }[url.pathname];
+    if (!page) return;
     e.respondWith((async () => {
-      const cached = await caches.match('./index.html');
+      const cached = await caches.match(page);
       const net = (async () => {
         const fresh = await fetch(req);
         /* a server error or a hotel sign-in page is never kept as the app */
         if (!fresh.ok || fresh.redirected) return cached || fresh;
         const c = await caches.open(CACHE);
-        await c.put('./index.html', fresh.clone());
+        await c.put(page, fresh.clone());
         return fresh;
       })();
       try {
