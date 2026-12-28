@@ -662,18 +662,21 @@ const live = L.B.map((b, k) => k).slice(1).filter(k => up[k] === k).sort((a, b) 
 }
 
 /* painted already? Then its own paints say where one part stops and the next starts. Each old piece that was cut stays known as a bigger thing */
+const jump97 = (z, r, G) => { const w = G.W >> 1, h = G.H >> 1, m = new Uint8Array(w * h); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) m[y * w + x] = r.map[y * 2 * G.W + x * 2]; return paintedAlready(z.col, w, h, m); };
+/* v097: after one look over the whole of it, is it painted? Only an answer: nothing is changed */
+function soon97(z, r, G){ if (jump97(z, r, G) > .55) return 1; const p = z.full && paint97(r.map, z.full, G.W, G.H); return p && many97(p.paints) ? 1 : 0; }
 function oldOf(z, r, G){
-  const w = G.W >> 1, h = G.H >> 1, m = new Uint8Array(w * h); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) m[y * w + x] = r.map[y * 2 * G.W + x * 2]; let old = paintedAlready(z.col, w, h, m); z.log.push('colour jump ' + (paintedAlready.v || 0).toFixed(3));
+  let old = jump97(z, r, G); z.log.push('colour jump ' + (paintedAlready.v || 0).toFixed(3));
   const p = z.full && paint97(r.map, z.full, G.W, G.H); z.full = null; if (!p) return old; if (old < .6 && many97(p.paints)) old = .6; z.log.push('paints ' + p.paints.length + ', pieces ' + r.n + ' to ' + p.n); if (old < .3) return old;
   const kids = Array.from({ length:r.n + 1 }, () => new Set()); for (let i = 0; i < p.map.length; i++) if (p.map[i]) kids[r.map[i]].add(p.map[i]); const size = new Uint32Array(p.n + 1); for (const v of p.map) size[v]++; const seen = new Set(), all = r.groups.map(g => g.flatMap(k => [...kids[k]])).concat(kids.map(k => [...k])).filter(g => g.length > 1 && !seen.has(g.sort((a, b) => a - b).join()) && seen.add(g.join()));
   r.groups = all.map(g => [g, g.reduce((t, k) => t + size[k], 0)]).sort((a, b) => a[1] - b[1]).map(g => g[0]); r.map = p.map; r.n = p.n; return old;
 }
 /* two real colours or more, each a fair bit of the model: that is paint, not the light in the room */
 function many97(P){ const all = P.reduce((t, p) => t + p.n, 0), C = P.filter(p => Math.hypot(p.c[0], p.c[1]) > 14 && p.n > all * .007); return C.some((p, i) => C.some((q, j) => j > i && (Math.hypot(p.c[0] - q.c[0], p.c[1] - q.c[1]) > 16 || p.c[0] * q.c[0] + p.c[1] * q.c[1] < .87 * Math.hypot(p.c[0], p.c[1]) * Math.hypot(q.c[0], q.c[1])))); }
-function tell(){ const z = Z; if (!z.geo || !z.A.length) return; const t = performance.now(), G = z.geo, r = piecesOf(z.A, { x:G.x0, y:G.y0, w:G.bw, h:G.bh }, z.S, z.Q[0], z.Q[1], z.E, G.W, G.H, i => z.al[(((i / G.W | 0) + G.oy) * OW + i % G.W + G.ox)] > 0), o = new Uint8Array(OW * OH); const old = z.done && z.col ? oldOf(z, r, G) : 0; for (let y = 0; y < G.H; y++) o.set(r.map.subarray(y * G.W, y * G.W + G.W), (y + G.oy) * OW + G.ox);
+function tell(){ const z = Z; if (!z.geo || !z.A.length) return; const t = performance.now(), G = z.geo, r = piecesOf(z.A, { x:G.x0, y:G.y0, w:G.bw, h:G.bh }, z.S, z.Q[0], z.Q[1], z.E, G.W, G.H, i => z.al[(((i / G.W | 0) + G.oy) * OW + i % G.W + G.ox)] > 0), o = new Uint8Array(OW * OH); let soon = 0; if (!z.done && z.col && !z.peek){ z.peek = 1; soon = soon97(z, r, G); } const old = z.done && z.col ? oldOf(z, r, G) : 0; for (let y = 0; y < G.H; y++) o.set(r.map.subarray(y * G.W, y * G.W + G.W), (y + G.oy) * OW + G.ox);
   /* what was drawn in below the photo belongs with the base it carries on from */
   { const end = Math.floor((z.ch - G.y0) * G.H / G.bh) + G.oy - 4; if (G.y0 + G.bh > z.ch + 2 && end > 12){ const n = new Map(); for (let y = end - 10; y < end; y++) for (let x = 0; x < OW; x++){ const v = o[y * OW + x]; if (v) n.set(v, (n.get(v) || 0) + 1); } const top = [...n].sort((p, q) => q[1] - p[1])[0]; if (top) for (let i = end * OW; i < o.length; i++) o[i] = z.al[i] > 0 ? top[0] : 0; } }
-  postMessage({ stage:'pieces', old, map:o, n:r.n, groups:r.groups, part:z.part(), done:z.done ? 1 : 0, ms:Math.round(performance.now() - t) }, [o.buffer]); }
+  postMessage({ stage:'pieces', soon, old, map:o, n:r.n, groups:r.groups, part:z.part(), done:z.done ? 1 : 0, ms:Math.round(performance.now() - t) }, [o.buffer]); }
 
 const bufs = o => [...new Set(Object.values(o).concat(Object.values(o.src || {})).filter(v => v && v.buffer).map(v => v.buffer))];
 /* one thing at a time, in the order asked. (To stop, the page closes this copy.) */
