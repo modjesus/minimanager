@@ -80,8 +80,8 @@ function outlineMap(m, w, h){
     for (let y = h - 1; y >= 0; y--) for (let x = w - 1; x >= 0; x--){ const i = y * w + x; if (d[i]) d[i] = Math.min(d[i], x < w - 1 ? d[i + 1] + 1 : 1e4, y < h - 1 ? d[i + w] + 1 : 1e4, x < w - 1 && y < h - 1 ? d[i + w + 1] + 1.41 : 1e4, y < h - 1 && x ? d[i + w - 1] + 1.41 : 1e4); } return d; };
   const a = go(i => m[i] > .5), b = go(i => m[i] <= .5); for (let i = 0; i < a.length; i++) a[i] = a[i] ? a[i] - .5 : .5 - b[i]; return a;
 }
-/* how far left and right it reaches on one row (not leaning) */
-function ringRow(R, y){ let l = 1e9, r = -1e9; for (const k of [0, .33, .67, 1]){ const a = R.a * (1 - RIM * k), v = (y - R.cy + R.h * k) / (R.b * (1 - RIM * k)); if (Math.abs(v) >= 1) continue; const q = a * Math.sqrt(1 - v * v); l = Math.min(l, R.cx - q); r = Math.max(r, R.cx + q); } if (y <= R.cy && y >= R.cy - R.h){ const a = R.a * (1 - RIM * (R.cy - y) / R.h); l = Math.min(l, R.cx - a); r = Math.max(r, R.cx + a); } return r < l ? null : [l, r]; }
+/* how far left and right it reaches on one row */
+function ringRow(R, y){ let l = 1e9, r = -1e9; if (R.t){ const c = Math.cos(R.t), s = Math.sin(R.t); for (const k of [0, .2, .4, .6, .8, 1]){ const a = R.a * (1 - RIM * k), b = R.b * (1 - RIM * k), v = y - R.cy + R.h * k, A = c * c / a / a + s * s / b / b, B = 2 * v * c * s * (1 / a / a - 1 / b / b), D = B * B - 4 * A * (v * v * (s * s / a / a + c * c / b / b) - 1); if (D < 0) continue; const q = Math.sqrt(D); l = Math.min(l, R.cx + (-B - q) / 2 / A); r = Math.max(r, R.cx + (-B + q) / 2 / A); } return r < l ? null : [l, r]; } for (const k of [0, .33, .67, 1]){ const a = R.a * (1 - RIM * k), v = (y - R.cy + R.h * k) / (R.b * (1 - RIM * k)); if (Math.abs(v) >= 1) continue; const q = a * Math.sqrt(1 - v * v); l = Math.min(l, R.cx - q); r = Math.max(r, R.cx + q); } if (y <= R.cy && y >= R.cy - R.h){ const a = R.a * (1 - RIM * (R.cy - y) / R.h); l = Math.min(l, R.cx - a); r = Math.max(r, R.cx + a); } return r < l ? null : [l, r]; }
 /* find the ring from the shape of the base (or of the whole miniature, with its base).
    o.end: the first row that is not in the photo. o.g: the picture, 0 to 1. o.only: the shape is the base alone. o.lean: it may lean */
 function fitRing(m, w, h, o){
@@ -114,7 +114,7 @@ function ringOn(m, w, h, g, end, cut){
   const at = ringAt(R); let both = 0, any = 0; for (let y = 0; y < Math.min(h, end); y += 2) for (let x = 0; x < w; x += 2){ const i = y * w + x, p = m[i] > .5, q = at(x, y)[0] < 0; if (q && !p && cut && cut[i] > .5 && at(x, y)[1] < 0) continue; if (p && q) both++; if (p || q) any++; } R.same = both / Math.max(1, any); return R;
 }
 /* the photo stops part way down the base. m: the cut-out, 0 to 1. Null when that is not what happened, or not enough of it shows */
-function cutOffBase(m, w, h, g, edge){
+function cutOffBase(m, w, h, g, edge, lean){
   let y1 = -1, y0 = -1, X0 = w, X1 = 0; for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (m[y * w + x] > .5){ if (y0 < 0) y0 = y; y1 = y; if (x < X0) X0 = x; if (x > X1) X1 = x; } if (y1 < 40) return null;
   const run = y => { let b = [0, 0, -1], s = -1; for (let x = 0; x <= w; x++){ const q = x < w && m[y * w + x] > .5; if (q && s < 0) s = x; if (!q && s >= 0){ if (x - s > b[0]) b = [x - s, s, x - 1]; s = -1; } } return b; };
   const wide = Math.max(X1 - X0, (y1 - y0) * .5);
@@ -123,8 +123,8 @@ function cutOffBase(m, w, h, g, edge){
   const a = run(Math.max(0, y1 - 1)), b = run(Math.max(0, y1 - Math.max(5, Math.round(wide * .015)))); if (b[0] < wide * .14 || a[0] < b[0] * .8) return null;   /* not one long straight cut */
   let most = b; for (let y = y1 - 2; y > y1 - wide * .35 && y > y0; y--){ const r = run(y); if (r[0] > most[0] && r[1] < b[2] && r[2] > b[1]) most = r; }
   const cx = (most[1] + most[2]) / 2, a0 = most[0] / 2, rows = []; { let l = b[1], r = b[2]; const st = Math.max(1, a0 * .5 / 14); for (let k = 0; k < 14; k++){ const y = Math.round(y1 - 2 - k * st); if (y <= y0) break; let p = Math.max(0, Math.min(w - 1, l)), q = Math.max(0, Math.min(w - 1, r)); /* follow the edge up from the row below */ const lim = a0 * .12; if (m[y * w + p] > .5){ let c = 0; while (p > 0 && m[y * w + p - 1] > .5 && c++ < lim) p--; } else { let c = 0; while (p < w - 1 && m[y * w + p] <= .5 && c++ < lim) p++; } if (m[y * w + q] > .5){ let c = 0; while (q < w - 1 && m[y * w + q + 1] > .5 && c++ < lim) q++; } else { let c = 0; while (q > 0 && m[y * w + q] <= .5 && c++ < lim) q--; } l = p; r = q; rows.push([y, l, r, 1.4 * (1 - k / 18)]); } }
-  const R = fitRing(m, w, h, { end:y1 + 1, g, rows, from:function*(){ for (const ka of [1, 1.04, 1.1, 1.2]) for (const r of [.12, .2, .28, .36, .45, .55, .66]) for (const hr of [.14, .22]) for (let dy = -.4; dy <= .5; dy += .06) for (const dx of [-.06, 0, .06]) yield { cx:cx + dx * a0, cy:y1 + dy * a0, a:a0 * ka, b:a0 * ka * r, t:0, h:hr * a0 * ka * Math.sqrt(1 - r * r) }; } });
-  if (!R || R.cy + R.b < y1 + 3) return null; R.y1 = y1; return R;
+  const R = fitRing(m, w, h, { end:y1 + 1, g, rows, lean, from:function*(){ for (const t of lean ? [-.36, -.24, -.12, .12, .24, .36] : [0]) for (const ka of lean ? [1, 1.1] : [1, 1.04, 1.1, 1.2]) for (const r of [.12, .2, .28, .36, .45, .55, .66]) for (const hr of [.14, .22]) for (let dy = -.4; dy <= .5; dy += lean ? .1 : .06) for (const dx of [-.06, 0, .06]) yield { cx:cx + dx * a0, cy:y1 + dy * a0, a:a0 * ka, b:a0 * ka * r, t, h:hr * a0 * ka * Math.sqrt(1 - r * r) }; } });
+  if (!R || R.cy + Math.hypot(R.a * Math.sin(R.t), R.b * Math.cos(R.t)) < y1 + 3) return null; R.y1 = y1; return R;
 }
 /* sure enough to draw it without being asked? */
 const ringSure = R => R.s > 6 && R.hit > .52 && R.sides[0] + R.sides[1] > .95 && Math.min(...R.sides) > (Math.max(...R.sides) > .85 && R.s > 8 ? .15 : .3);

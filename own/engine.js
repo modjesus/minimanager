@@ -2,16 +2,15 @@
    Runs in the background on the device itself. Nothing is sent anywhere.
    It runs twice over, to stay small: one copy takes the long heavy look at the picture and is
    then closed for good; a second, light one is handed the result and does everything after. */
-importScripts('ort.wasm.min.js', 'parts.js', 'base.js?92');   /* the number changes when that file does, so a phone never keeps the old one */
-const FILES = { ort:['ort.wasm.gz', 3799585], cut:['cut.bin.gz', 2142723], enc:['enc.bin.gz', 8774928], dec:['dec.bin.gz', 3712961] };
+importScripts('ort.wasm.min.js', 'parts.js', 'base.js?96');   /* the number changes when that file does, so a phone never keeps the old one */
+const FILES = { ort:['ort.wasm.gz', 3799585], see:[['see-1.bin', 'see-2.bin'], 30738254], enc:['enc.bin.gz', 8774928], dec:['dec.bin.gz', 3712961] };
 const say = (id, m, t) => postMessage(Object.assign({ id }, m), t || []);
 const raw = {}, ses = {};
 
 /* ----- getting ready ----- */
 async function fetchGz(name, onBytes){
-  const [u, size] = FILES[name], r = await fetch(u); if (!r.ok || !r.body) throw new Error('offline');
-  let got = 0; const count = new TransformStream({ transform(c, k){ got += c.length; onBytes(Math.min(got, size)); k.enqueue(c); } });
-  let b = new Uint8Array(await new Response(r.body.pipeThrough(count)).arrayBuffer());
+  const [u, size] = FILES[name], L = []; let got = 0; for (const x of [].concat(u)){ const r = await fetch(x); if (!r.ok || !r.body) throw new Error('offline'); const count = new TransformStream({ transform(c, k){ got += c.length; onBytes(Math.min(got, size)); k.enqueue(c); } }); L.push(await new Response(r.body.pipeThrough(count)).arrayBuffer()); }
+  let b = new Uint8Array(L.length > 1 ? await new Blob(L).arrayBuffer() : L[0]);
   if (b[0] === 0x1f && b[1] === 0x8b) b = new Uint8Array(await new Response(new Blob([b]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer());
   onBytes(size); return b;
 }
@@ -33,7 +32,7 @@ const coming = {};
 function ready(id, ks){ return Promise.all(ks.map(k => raw[k] || (k === 'ort' && ortUp) || (coming[k] = coming[k] || fetchGz(k, n => say(id, { stage:'download', k, got:n })).then(b => { if (k === 'ort') ortOn(b); else raw[k] = b; }).catch(e => { delete coming[k]; throw new Error('offline'); })))); }
 let ortUp = null;
 function ortOn(b){ ortUp = b; ort.env.wasm.numThreads = 1; ort.env.wasm.wasmPaths = { mjs:new URL('ort-wasm.js', self.location.href).href }; ort.env.wasm.wasmBinary = b.buffer; }
-const open = async k => ses[k] || (ses[k] = await ort.InferenceSession.create((b => { delete raw[k]; delete coming[k]; return b; })(unpack(raw[k])), { executionProviders:['wasm'], graphOptimizationLevel:'all', enableCpuMemArena:k === 'dec', enableMemPattern:k === 'dec' }));
+const open = async k => ses[k] || (ses[k] = await ort.InferenceSession.create((b => { delete raw[k]; delete coming[k]; return b; })(k === 'see' ? raw[k] : unpack(raw[k])), { executionProviders:['wasm'], graphOptimizationLevel:'all', enableCpuMemArena:k === 'dec', enableMemPattern:k === 'dec' }));
 const shut = async k => { if (ses[k]){ const s = ses[k]; delete ses[k]; await s.release(); } };
 const T = (d, dims) => new ort.Tensor('float32', d, dims);
 
@@ -81,11 +80,18 @@ const sig = v => 1 / (1 + Math.exp(-v));
 
 /* ----- the photo being worked on ----- */
 let J = null, clock = 0; const times = []; const T0 = k => { const n = performance.now(); times.push(k + ' ' + Math.round(n - clock)); clock = n; };   /* { rgba,w,h, crop:{x,y,s}, k, cw,ch, emb, near, cut, parts } */
-async function rough(rgb, w, h, x0, y0, cw, ch){
-  const s = await open('cut'), a = resize(rgb, w, h, 3, 320, 320, x0, y0, cw, ch), t = new Float32Array(3 * 102400); let mx = 1e-6; for (const v of a) if (v > mx) mx = v;
-  const M = [.485, .456, .406], S = [.229, .224, .225]; for (let i = 0; i < 102400; i++) for (let c = 0; c < 3; c++) t[c * 102400 + i] = (a[i * 3 + c] / mx - M[c]) / S[c];
-  const r = await s.run({ [s.inputNames[0]]:T(t, [1, 3, 320, 320]) }), o = r[s.outputNames[0]].data; let lo = 1, hi = 0; for (const v of o){ if (v < lo) lo = v; if (v > hi) hi = v; }
-  return { p:Float32Array.from(o, v => (v - lo) / (hi - lo || 1)), hi, a };
+/* one look for the model in part of the photo, S dots on its longest side: how sure it is of each dot, 0 to 1. flip: look at it mirrored, which now and then sees what the plain look missed */
+async function seek(rgb, w, h, x0, y0, cw, ch, S, flip){
+  const s = await open('see'), k = S / Math.max(cw, ch), W = Math.max(256, Math.round(cw * k / 32) * 32), H = Math.max(256, Math.round(ch * k / 32) * 32), n = W * H, a = resize(rgb, w, h, 3, W, H, x0, y0, cw, ch), t = new Float32Array(3 * n);
+  for (let i = 0; i < n; i++){ const k = flip ? i - i % W + W - 1 - i % W : i; for (let c = 0; c < 3; c++) t[c * n + k] = a[i * 3 + c] / 255 - .5; }
+  const o = (await s.run({ img:T(t, [1, 3, H, W]) })).mask.data; return { m:Float32Array.from(o, flip ? (_, i) => o[i - i % W + W - 1 - i % W] : v => v), w:W, h:H, x:x0, y:y0, cw, ch };
+}
+/* the whole photo: where the model is */
+async function rough(rgb, w, h, x0, y0, cw, ch){ const o = await seek(rgb, w, h, x0, y0, cw, ch, 640), p = resize(o.m, o.w, o.h, 1, 320, 320); let hi = 0; for (const v of p) if (v > hi) hi = v; return Object.assign(o, { p, hi, a:resize(rgb, w, h, 3, 320, 320, x0, y0, cw, ch) }); }
+/* a look laid into the working picture (part X, Y, CW, CH of the photo). Where it did not look, take what is given */
+function lay(o, X, Y, CW, CH, cw, ch, rest){
+  const f = new Float32Array(cw * ch), kx = CW / cw, ky = CH / ch, sx = o.w / o.cw, sy = o.h / o.ch; for (let y = 0; y < ch; y++){ const v = (Y + (y + .5) * ky - o.y) * sy - .5; for (let x = 0; x < cw; x++){ const u = (X + (x + .5) * kx - o.x) * sx - .5, i = y * cw + x; if (u < -.5 || v < -.5 || u > o.w - .5 || v > o.h - .5){ f[i] = rest ? rest[i] : 0; continue; }
+    const a = Math.max(0, Math.min(o.w - 2, u | 0)), b = Math.max(0, Math.min(o.h - 2, v | 0)), p = Math.max(0, Math.min(1, u - a)), q = Math.max(0, Math.min(1, v - b)), j = b * o.w + a; f[i] = (o.m[j] * (1 - p) + o.m[j + 1] * p) * (1 - q) + (o.m[j + o.w] * (1 - p) + o.m[j + o.w + 1] * p) * q; } } return f;
 }
 const N = 256;   /* the finder's own small size */
 /* ask the finder: points [[x,y,1 or 0]] on the 1024 picture, and a rough shape if there is one.
@@ -120,7 +126,7 @@ function photoInside(px, w, h){
 const part4 = (px, w, q) => { const o = new Uint8ClampedArray(q.w * q.h * 4); for (let y = 0; y < q.h; y++) o.set(px.subarray(((y + q.y) * w + q.x) * 4, ((y + q.y) * w + q.x + q.w) * 4), y * q.w * 4); return o; };
 /* box: look here instead, when the first look cut the model too close */
 async function look(id, rgba, w, h, box, mine, keep){
-  await ready(id, ['ort', 'cut', 'enc']); say(id, { stage:'lift' }); clock = performance.now(); times.length = 0;
+  await ready(id, ['ort', 'see', 'enc']); say(id, { stage:'lift' }); clock = performance.now(); times.length = 0;
   const inn = photoInside(rgba, w, h), off = inn ? [inn.x, inn.y] : [0, 0]; if (inn){ rgba = part4(rgba, w, inn); w = inn.w; h = inn.h; }
   const rgb = new Float32Array(w * h * 3); for (let i = 0, j = 0; i < rgba.length; i += 4){ rgb[j++] = rgba[i]; rgb[j++] = rgba[i + 1]; rgb[j++] = rgba[i + 2]; }
   /* once over the whole photo to find the model, then again close up */
@@ -133,14 +139,16 @@ async function look(id, rgba, w, h, box, mine, keep){
   x0 *= w / 320; x1 *= w / 320; y0 *= h / 320; y1 *= h / 320; const pad = .27 * Math.max(x1 - x0, y1 - y0);
   let X = Math.max(0, Math.floor(x0 - pad)), Y = Math.max(0, Math.floor(y0 - pad)), CW = Math.min(w, Math.ceil(x1 + pad)) - X, CH = Math.min(h, Math.ceil(y1 + pad)) - Y;
   if (box){ X = Math.max(0, box.x - off[0]); Y = Math.max(0, box.y - off[1]); CW = Math.min(w, Math.ceil(box.x - off[0] + box.w)) - X; CH = Math.min(h, Math.ceil(box.y - off[1] + box.h)) - Y; }
-  /* only worth a closer look when the model is small in the photo */
-  const close = CW * CH < w * h * .55, near = close ? await rough(rgb, w, h, X, Y, CW, CH) : null; await shut('cut');
+  /* the closer looks are framed tight round the model, with room under it for a base. The third only when the first two leave a good part of it in doubt */
+  let Q = [X, Y, CW, CH]; if (!box){ const R = blobs(A.p, 320, 320, v => v > .5).B.slice(1), top = R.reduce((a, b) => b.n > a.n ? b : a, { n:0 }); if (top.n){ const l = top.x0 * w / 320, r = (top.x1 + 1) * w / 320, t = top.y0 * h / 320, b = (top.y1 + 1) * h / 320, d = .14 * Math.max(r - l, b - t), x = Math.max(X, l - d | 0), y = Math.max(Y, t - d | 0); Q = [x, y, Math.min(X + CW, Math.ceil(r + d)) - x, Math.min(Y + CH, Math.ceil(b + d * 2.6)) - y]; } }
+  say(id, { stage:'closer' }); const B1 = await seek(rgb, w, h, ...Q, 768); let sure = 0, half = 0; for (const v of B1.m) if (v > .85) sure++; else if (v > .15) half++;
+  if (half > sure * .19) say(id, { stage:'again' }); const C1 = half > sure * .19 ? await seek(rgb, w, h, ...Q, 768, 1) : null; await shut('see');
   /* the picture the finder works from: the crop, longest side 1024 */
   const k = 1024 / Math.max(CW, CH), cw = Math.round(CW * k), ch = Math.round(CH * k), pic = resize(rgb, w, h, 3, cw, ch, X, Y, CW, CH);
-  J = { off, shot:!!inn, size:[w, h], crop:{ x:X, y:Y, w:CW, h:CH }, edge:[X < 2, Y < 2, X + CW > w - 2, Y + CH > h - 2], k, cw, ch, pic, far:resize(A.p, 320, 320, 1, cw, ch, X * 320 / w, Y * 320 / h, CW * 320 / w, CH * 320 / h) }; J.src = { rgba, w, h, x:X, y:Y }; J.near = near ? resize(near.p, 320, 320, 1, cw, ch) : J.far;
+  J = { off, shot:!!inn, size:[w, h], crop:{ x:X, y:Y, w:CW, h:CH }, edge:[X < 2, Y < 2, X + CW > w - 2, Y + CH > h - 2], k, cw, ch, pic, far:lay(A, X, Y, CW, CH, cw, ch) }; J.src = { rgba, w, h, x:X, y:Y }; J.near = lay(B1, X, Y, CW, CH, cw, ch, J.far); J.third = C1 ? lay(C1, X, Y, CW, CH, cw, ch, J.far) : null;
   /* one of several was chosen: everything outside its outline is somebody else */
   const over = (o, soft) => { const c = o.crop, out = new Float32Array(cw * ch).fill(-1); for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++){ const u = ((X + off[0] - c.x) + (x + .5) / k) * o.w / c.w - .5, v = ((Y + off[1] - c.y) + (y + .5) / k) * o.h / c.h - .5; if (u < 0 || v < 0 || u > o.w - 1.001 || v > o.h - 1.001) continue; const a = u | 0, b = v | 0, f = u - a, g = v - b, i = b * o.w + a; out[y * cw + x] = ((o.m[i] * (1 - f) + o.m[i + 1] * f) * (1 - g) + (o.m[i + o.w] * (1 - f) + o.m[i + o.w + 1] * f) * g) / 255; } return out; };
-  if (mine){ const o = over(mine).map(v => Math.max(0, v)), m = boxBlur(o, cw, ch, 7); if (mine.group){ J.raw = o; J.tap = [(mine.at[0] - off[0] - X) * k, (mine.at[1] - off[1] - Y) * k]; } J.mine = m.map(v => v > .06 ? 1 : 0); J.near = J.near.map((v, i) => J.mine[i] ? Math.max(v, m[i] * .9) : 0); J.far = J.far.map((v, i) => J.mine[i] ? Math.max(v, m[i] * .9) : 0); }
+  if (mine){ const o = over(mine).map(v => Math.max(0, v)), m = boxBlur(o, cw, ch, 7); if (mine.group){ J.raw = o; J.tap = [(mine.at[0] - off[0] - X) * k, (mine.at[1] - off[1] - Y) * k]; } J.mine = m.map(v => v > .06 ? 1 : 0); J.near = J.near.map((v, i) => J.mine[i] ? Math.max(v, m[i] * .9) : 0); J.far = J.far.map((v, i) => J.mine[i] ? Math.max(v, m[i] * .9) : 0); if (J.third) J.third = J.third.map((v, i) => J.mine[i] ? Math.max(v, m[i] * .9) : 0); }
   if (keep) J.keep = over(keep);
   T0('rough'); say(id, { stage:'study' });
   await study();
@@ -158,31 +166,118 @@ const up = z => resize(z, N, N, 1, J.cw, J.ch, 0, 0, J.cw / 4, J.ch / 4);
 const grey = () => { if (J.g) return J.g; const g = new Float32Array(J.cw * J.ch); for (let i = 0; i < g.length; i++) g[i] = (.299 * J.pic[i * 3] + .587 * J.pic[i * 3 + 1] + .114 * J.pic[i * 3 + 2]) / 255; return J.g = g; };
 /* a crisp edge from a rough shape, following the edges in the photo */
 function crisp(z, gain = 1){ const a = up(z), n = a.length; for (let i = 0; i < n; i++) a[i] = sig(a[i] * gain); const g = guided(grey(), a, J.cw, J.ch, 6, 4e-4), o = new Float32Array(n); for (let i = 0; i < n; i++){ const v = (.5 * g[i] + .5 * a[i] - .5) * 3.2 + .5; o[i] = v < 0 ? 0 : v > 1 ? 1 : v; } return o; }
+/* ----- the looks, put together -----
+   Two looks at the photo, or three. The wide one keeps the base, the close one keeps the fine points. Thin things need
+   the looks to agree, which is what keeps the lines of a cutting mat out. Solid ones low down, which is
+   where a base is, need only one that is sure */
+function thick(m, w, h, r){ const run = (a, f) => { const t = new Float32Array(a.length), o = new Float32Array(a.length); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++){ let v = a[y * w + x]; for (let q = Math.max(0, x - r); q <= Math.min(w - 1, x + r); q++) v = f(v, a[y * w + q]); t[y * w + x] = v; } for (let y = 0; y < h; y++) for (let x = 0; x < w; x++){ let v = t[y * w + x]; for (let q = Math.max(0, y - r); q <= Math.min(h - 1, y + r); q++) v = f(v, t[q * w + x]); o[y * w + x] = v; } return o; }; return run(run(m, (a, b) => a < b ? a : b), (a, b) => a > b ? a : b); }
+function agree(){
+  const w = J.cw, h = J.ch, n = w * h, A = J.far, B = J.near, F = J.third, mean = new Float32Array(n), top = new Float32Array(n); for (let i = 0; i < n; i++){ mean[i] = F ? (A[i] + 2 * B[i] + 2 * F[i]) / 5 : (A[i] + 2 * B[i]) / 3; top[i] = Math.max(A[i], B[i], F ? F[i] : 0); }
+  let y0 = 0, c = 0; for (let i = 0; i < n; i++) if (mean[i] > .85){ y0 += i / w | 0; c++; } y0 = c ? y0 / c : 0;
+  const solid = thick(top, w, h, 5), more = blobs(solid.map((v, i) => mean[i] <= .5 && v + mean[i] > 1 ? 1 : 0), w, h), low = new Float32Array(more.B.length); for (let i = 0; i < n; i++) if (more.L[i]) low[more.L[i]] += (i / w | 0) - y0; for (let i = 0; i < n; i++) if (more.L[i] ? low[more.L[i]] > 0 : mean[i] > .5 || i > y0 * w) mean[i] = Math.max(mean[i], (solid[i] + mean[i]) / 2); return mean;
+}
+/* the model, and what floats free of it: small loose things are the table's, unless they are sure and right beside it */
+function loose(){
+  const w = J.cw, h = J.ch, B = blobs(J.cut, w, h, v => v > .5), big = B.B.reduce((a, b, i) => b && (!a || b.n > B.B[a].n) ? i : a, 0); if (!big) return; const main = Float32Array.from(B.L, v => v === big ? 1 : 0), near = boxBlur(main, w, h, 14), sum = new Float32Array(B.B.length), by = new Uint8Array(B.B.length); for (let i = 0; i < main.length; i++) if (B.L[i]){ sum[B.L[i]] += J.p[i]; if (near[i] > .004) by[B.L[i]] = 1; }
+  const go = B.B.map((b, i) => b && i !== big && b.n < B.B[big].n * .3 && !(by[i] && sum[i] / b.n > .7)); for (let i = 0; i < main.length; i++) if (go[B.L[i]]) J.cut[i] = 0; else if (!B.L[i] && J.cut[i] > 0 && J.cut[i] <= .5){ const x = i % w; let ok = 0; for (const j of [x ? i - 1 : i, x < w - 1 ? i + 1 : i, i - w, i + w, i - 2 * w, i + 2 * w, i - 2, i + 2]) if (j >= 0 && j < main.length && B.L[j] && !go[B.L[j]]){ ok = 1; break; } if (!ok) J.cut[i] = 0; }
+}
+/* gaps wholly inside the outline: the colours of the model in one mean it is part of the model, the colours of the table mean you can see through */
+function gaps(){
+  const w = J.cw, h = J.ch, n = w * h, Q = 14, key = i => (J.pic[i * 3] * Q / 256 | 0) * Q * Q + (J.pic[i * 3 + 1] * Q / 256 | 0) * Q + (J.pic[i * 3 + 2] * Q / 256 | 0), In = new Float32Array(Q * Q * Q), Out = new Float32Array(Q * Q * Q), B = blobs(J.cut, w, h, v => v <= .5), edge = B.B.map(b => b && (b.x0 < 1 || b.y0 < 1 || b.x1 > w - 2 || b.y1 > h - 2)), sk = J.skin || (J.skin = skinMap()); let a = 1, b = 1;
+  for (let i = 0; i < n; i++) if (B.L[i]){ if (edge[B.L[i]] && J.p[i] < .1){ Out[key(i)]++; b++; } } else if (J.p[i] > .9){ In[key(i)]++; a++; }
+  const T = B.B.map(() => [0, 0, 0, 0]); for (let i = 0; i < n; i++){ const k = B.L[i]; if (!k || edge[k]) continue; const p = In[key(i)] / a, q = Out[key(i)] / b; r = p / (p + q + 1e-6); T[k][0] += r; if (sk[i] > .5) T[k][1]++; if (r > .8) T[k][2]++; T[k][3] += J.p[i]; }
+  const fill = B.B.map((q, k) => q && !edge[k] && q.n > 13 && (T[k][0] / q.n > .62 || (T[k][2] > q.n * .3 && T[k][3] > q.n * .15)) && T[k][1] < q.n * .5); for (let i = 0; i < n; i++) if (fill[B.L[i]]) J.cut[i] = 1;
+}
+/* the dark gap between two fingers, taken for a piece of the base: a thin dark sliver with skin on both sides */
+function slivers(){
+  const w = J.cw, h = J.ch, n = w * h, S = Float32Array.from(J.cut, v => v > .5 ? 1 : 0), fat = thick(S, w, h, 8), R = blobs(S.map((v, i) => v && !fat[i] ? 1 : 0), w, h), sk = J.skin || (J.skin = skinMap()), g = grey(), T = R.B.map(() => [0, 0, 0]), on = S.reduce((a, v) => a + v, 0);
+  for (let i = 0; i < n; i++){ const k = R.L[i]; if (!k) continue; const t = T[k], x = i % w; t[2] += g[i]; for (const j of [x > 9 ? i - 10 : -1, x < w - 10 ? i + 10 : -1, i - 10 * w, i + 10 * w]) if (j >= 0 && j < n && !S[j]){ t[1]++; if (sk[j] > .5) t[0]++; } }
+  const go = R.B.map((b, k) => b && b.n > 30 && b.n < on * .03 && T[k][1] > b.n * .8 && T[k][0] > T[k][1] * .72 && T[k][2] / b.n < .22); let any = 0; for (let i = 0; i < n; i++) if (go[R.L[i]]){ J.cut[i] = 0; any = 1; } return any;
+}
+/* next to nothing found: grey plastic on a grey desk. Then the best whole thing in the middle of the picture is it */
+async function guess(){
+  let on = 0, sure = 0; for (let i = 0; i < J.cut.length; i++) if (J.cut[i] > .5){ on++; sure += J.p[i]; } if (on > J.cut.length * (sure < on * .8 ? .08 : .02)) return; const W = Math.ceil(J.cw / 4), H = Math.ceil(J.ch / 4), sk = down(J.skin || (J.skin = skinMap())); let win = null;
+  for (const [u, v] of [[.5, .5], [.5, .4], [.5, .6], [.4, .5], [.6, .5]]) for (const x of await ask([[u * J.cw, v * J.ch, 1]])){ let n = 0, a = 0, b = 0, s = 0; for (let i = 0; i < x.z.length; i++){ const z = x.z[i]; if (z > 1) a++; if (z > -1) b++; if (z > 0){ n++; if (sk[i] > .55) s++; } } n /= W * H; if (n < .03 || n > .6 || s > n * W * H * .5 || x.q < .8 || rimOf(i => x.z[i] > 0, W, H) > 24) continue; const g = x.q + .35 * a / b + Math.min(n, .25) * 1.6; if (!win || g > win.g) win = { g, z:x.z }; }
+  if (win){ J.cut = tidy(crisp(win.z)); J.p = Float32Array.from(J.cut); J.dbg.guess = 1; }
+}
+/* the lines of a cutting mat, and hairs left along a finger: thin, grey, and doubted by at least one look. A flame or a coloured wisp stays, and so does any point the looks agree on */
+function threads(){
+  const w = J.cw, h = J.ch, n = w * h, C = J.cut, P = J.pic, on = Float32Array.from(C, v => v > .5 ? 1 : 0), fat = boxBlur(thick(on, w, h, 3), w, h, 2), t = new Float32Array(n), lo = new Float32Array(n), looks = [J.near, J.far, J.third].filter(Boolean); for (let i = 0; i < n; i++){ if (on[i] && fat[i] < .02) t[i] = 1; lo[i] = Math.min(...looks.map(p => p[i])); }
+  const B = blobs(t, w, h, v => v > .5), S = B.B.map(() => [0, 0, 0, w, 0, h, 0]); for (let i = 0; i < n; i++) if (B.L[i]){ const s = S[B.L[i]], x = i % w, y = i / w | 0; s[0]++; s[1] += lo[i]; s[2] += Math.max(P[3 * i], P[3 * i + 1], P[3 * i + 2]) - Math.min(P[3 * i], P[3 * i + 1], P[3 * i + 2]); s[3] = Math.min(s[3], x); s[4] = Math.max(s[4], x); s[5] = Math.min(s[5], y); s[6] = Math.max(s[6], y); }
+  const bad = S.map(s => s[0] >= 50 && Math.hypot(s[4] - s[3], s[6] - s[5]) >= 24 && (s[1] < s[0] * .12 || (s[1] < s[0] * .6 && s[2] < s[0] * 42))), bl = boxBlur(lo, w, h, 3), go = new Float32Array(n), stay = new Uint8Array(n); let k = 0; for (let i = 0; i < n; i++) if (B.L[i] && bad[B.L[i]] && bl[i] < .7){ go[i] = 1; k++; }
+  /* but a spike narrows to a point, and a printed line keeps one width: walk out from the miniature along each one, and what narrows stays */
+  if (k){ const lev = new Int32Array(n).fill(-1), Q = []; for (let i = w; i < n - w; i++) if (B.L[i] && bad[B.L[i]] && [1, -1, w, -w].some(o => on[i + o] && !B.L[i + o])){ lev[i] = 0; Q.push(i); } const W2 = bad.map(() => null); for (let q = 0; q < Q.length; q++){ const i = Q[q], b = B.L[i], c = W2[b] || (W2[b] = []); c[lev[i]] = (c[lev[i]] || 0) + 1; for (const o of [1, -1, w, -w]){ const j = i + o; if (B.L[j] === b && lev[j] < 0){ lev[j] = lev[i] + 1; Q.push(j); } } }
+    const end = W2.map(c => { if (!c || c.length < 8) return -1; const S = c.map((_, d) => { let a = 0, m = 0; for (let j = Math.max(0, d - 2); j <= Math.min(c.length - 1, d + 2); j++){ a += c[j]; m++; } return a / m; }), top = Math.max(...S.slice(0, 8)); if (top < 4) return -1; for (let d = 4; d < S.length; d++){ if (S[d] > top * 1.35) return -1; if (S[d] <= Math.max(1.6, top * .42)) return d + 3; } return -1; });
+    J.dbg.tips = end.filter(v => v > 0); for (let i = 0; i < n; i++) if (go[i] && lev[i] >= 0 && lev[i] <= end[B.L[i]]){ go[i] = 0; k--; stay[i] = 1; } }
+  if (!k) return 0; const e = boxBlur(go, w, h, 2); for (let i = 0; i < n; i++) if (e[i] > .02 && fat[i] < .3 && !stay[i]) C[i] = 0; J.cut = tidy(C); loose(); return k;
+}
+/* a pot, a tube of glue or the model behind, caught up in the cut-out: out of focus next to the miniature, and never sure in every look. Whole things only, that stick out past the edge, and never down by the base, where a plain rim looks soft too */
+function inFocus(){
+  const w = J.cw, h = J.ch, P = J.pic, g = new Float32Array(w * h); for (let i = 0; i < g.length; i++) g[i] = .299 * P[3 * i] + .587 * P[3 * i + 1] + .114 * P[3 * i + 2];
+  const soft = s => { const n = Math.ceil(s * 3), K = []; let t = 0; for (let i = -n; i <= n; i++){ const v = Math.exp(-i * i / (2 * s * s)); K.push(v); t += v; } const a = new Float32Array(g.length), b = new Float32Array(g.length); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++){ let v = 0; for (let i = -n; i <= n; i++) v += K[i + n] * g[y * w + Math.min(w - 1, Math.max(0, x + i))]; a[y * w + x] = v / t; } for (let y = 0; y < h; y++) for (let x = 0; x < w; x++){ let v = 0; for (let i = -n; i <= n; i++) v += K[i + n] * a[Math.min(h - 1, Math.max(0, y + i)) * w + x]; b[y * w + x] = v / t; } return b; };
+  const slope = a => { const o = new Float32Array(a.length); for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++){ const i = y * w + x, u = a[i - w + 1] + 2 * a[i + 1] + a[i + w + 1] - a[i - w - 1] - 2 * a[i - 1] - a[i + w - 1], v = a[i + w - 1] + 2 * a[i + w] + a[i + w + 1] - a[i - w - 1] - 2 * a[i - w] - a[i - w + 1]; o[i] = Math.hypot(u, v); } return o; };
+  const s = slope(soft(.8)), r = slope(soft(2.4)); for (let i = 0; i < r.length; i++) r[i] = s[i] / (r[i] + 1e-3); return { s, r };
+}
+/* what hung on only by the clutter or the lines: a loose piece, softer than the miniature, that not every look agreed on */
+function strays(){
+  const w = J.cw, h = J.ch, n = w * h, C = J.cut, { s, r } = inFocus(), looks = [J.near, J.far, J.third].filter(Boolean), B = blobs(C, w, h, v => v > .3), all = B.B.slice(1).reduce((a, b) => a + (b ? b.n : 0), 0), top = Math.max(1, ...B.B.slice(1).map(b => b ? b.n : 0));
+  const M = B.B.map(() => []), lo = new Float32Array(B.B.length); for (let i = 0; i < n; i++) if (B.L[i] && C[i] > .5){ M[B.L[i]].push(i); lo[B.L[i]] += Math.min(...looks.map(p => p[i])); }
+  const sharp = L => { if (L.length < 50) return 9; const v = Float32Array.from(L, i => s[i]).sort(), t = Math.max(12, v[Math.floor(v.length * .85)]), q = Float32Array.from(L.filter(i => s[i] >= t), i => r[i]).sort(); return q.length > 20 ? q[q.length >> 1] : 9; }, big = B.B.findIndex((b, k) => k && b && b.n === top), cs = sharp(M[big]); let k = 0;
+  const bad = B.B.map((b, j) => j && b && j !== big && b.n < all * .12 && lo[j] < M[j].length * .85 && sharp(M[j]) < cs * .86); for (let i = 0; i < n; i++) if (B.L[i] && bad[B.L[i]]){ C[i] = 0; k++; } return k;
+}
+async function clutter(){
+  const w = J.cw, h = J.ch, n = w * h, C = J.cut, { s, r } = inFocus(), at = (L, q) => L.length ? L.sort((a, b) => a - b)[Math.min(L.length - 1, Math.floor(L.length * q))] : 0;
+  const sharp = (f, q) => { const L = []; for (let i = 0; i < n; i++) if (f(i)) L.push(s[i]); if (L.length < 50) return 9; const t = Math.max(12, at(Float32Array.from(L), q)), M = []; for (let i = 0; i < n; i++) if (s[i] >= t && f(i)) M.push(r[i]); return M.length > 20 ? at(Float32Array.from(M), .5) : 9; };
+  let y0 = h, y1 = 0, all = 0; for (let i = 0; i < n; i++) if (C[i] > .5){ all++; const y = i / w | 0; if (y < y0) y0 = y; if (y > y1) y1 = y; } if (all < 900) return 0; const cs = sharp(i => C[i] > .5, .85), H = y1 - y0;
+  const looks = [J.near, J.far, J.third].filter(Boolean), W = new Float32Array(n), V = new Float32Array(n), lo = new Float32Array(n); for (let i = 0; i < n; i++){ if (C[i] > .5 && s[i] >= 12){ W[i] = 1; V[i] = r[i]; } lo[i] = Math.min(...looks.map(p => p[i])); }
+  const bw = boxBlur(W, w, h, 10), bv = boxBlur(V, w, h, 10), bl = boxBlur(lo, w, h, 8), core = boxBlur(Float32Array.from(C, v => v > .5 ? 1 : 0), w, h, 4), P = [];
+  for (let y = Math.max(4, y0); y < y0 + H * .84; y += 4) for (let x = 4; x < w - 4; x += 4){ const i = y * w + x; if (core[i] > .98 && bw[i] > .04 && bl[i] < .92){ const v = bv[i] / bw[i] / cs; if (v < .76) P.push([v, x, y]); } }
+  P.sort((a, b) => a[0] - b[0]); const pts = []; for (const p of P) if (pts.length < 14 && pts.every(q => Math.hypot(q[1] - p[1], q[2] - p[2]) > 26)) pts.push(p);
+  const go = new Float32Array(n), said = []; let gone = 0; for (const p of pts){ if (go[p[2] * w + p[1]] > .5) continue; let best = null; for (const q of await ask([[p[1], p[2], 1]])){ if (q.q < .88) continue; const m = up(q.z).map(v => sig(v)); let k = 0, on = 0, sy = 0, rim = 0, out = 0; const T = looks.map(() => 0), E = new Uint8Array(n);
+      for (let i = 0; i < n; i++) if (m[i] > .5){ k++; sy += i / w | 0; if (C[i] > .5){ on++; looks.forEach((L, j) => { T[j] += L[i]; }); } const x = i % w; if (x > 1 && x < w - 2 && i > 2 * w && i < n - 2 * w && (m[i - 2] < .5 || m[i + 2] < .5 || m[i - 2 * w] < .5 || m[i + 2 * w] < .5)){ rim++; for (const j of [i, i - 2, i + 2, i - 2 * w, i + 2 * w]) E[j] = 1; if (C[i - 4] < .5 || C[i + 4] < .5 || C[Math.max(0, i - 4 * w)] < .5 || C[Math.min(n - 1, i + 4 * w)] < .5) out++; } }
+      if (!k || on < k * .55 || k > all * .2 || k < all * .003) continue; const low = Math.min(...T) / on, f = (sy / k - y0) / H; if (low > .85 || f > .8) continue; const a = sharp(i => m[i] > .5, .85) / cs, b = sharp(i => E[i], .7) / cs; said.push([p[1], p[2], a, b, low, f, k / all, out / rim].map(v => +v.toFixed(2)));
+      if (((a < .68 && b < .78 && a + b < 1.45) || (a < .72 && b < .7 && low < .3)) && out > rim * .3 && (!best || k > best.k)) best = { k, m }; }
+    if (best){ gone++; for (let i = 0; i < n; i++) go[i] = Math.max(go[i], best.m[i]); } }
+  J.dbg.soft = said; if (!gone) return 0; const full = boxBlur(go, w, h, 4), e = boxBlur(Float32Array.from(go, (v, i) => Math.max(v, full[i] > .42 ? 1 : 0)), w, h, 1); for (let i = 0; i < n; i++) if (e[i] > .02) C[i] = Math.min(C[i], Math.max(0, 1 - e[i] * 1.6));
+  /* and the crumbs of it: loose bits, and bits of the same strong colour */ const by = boxBlur(go, w, h, 9), P3 = J.pic, G = [0, 0, 0]; let gn = 0; for (let i = 0; i < n; i++) if (go[i] > .5){ gn++; for (let q = 0; q < 3; q++) G[q] += P3[3 * i + q]; } for (let q = 0; q < 3; q++) G[q] /= Math.max(1, gn);
+  /* bits of a brightly coloured thing keep its exact hue and its strength, which painted gold next to it does not: follow them out from where it was */
+  const hue = (r, g, b) => { const a = Math.max(r, g, b), c = Math.min(r, g, b), d = a - c; return [d ? (a === r ? ((g - b) / d + 6) % 6 : a === g ? (b - r) / d + 2 : (r - g) / d + 4) * 60 : 0, a ? d / a : 0]; }, [H0, S0] = hue(...G); if (Math.max(...G) - Math.min(...G) > 70){ const like = i => { if (C[i] < .02) return false; const [a, b] = hue(P3[3 * i], P3[3 * i + 1], P3[3 * i + 2]), d = Math.abs(a - H0); return Math.min(d, 360 - d) < 5 && b > S0 * .62; }, Q = []; for (let i = 0; i < n; i++) if (by[i] > .03 && like(i)){ C[i] = 0; Q.push(i); } for (let q = 0; q < Q.length; q++) for (const o of [1, -1, w, -w]){ const i = Q[q] + o; if (i > 0 && i < n && like(i)){ C[i] = 0; Q.push(i); } } }
+  const B = blobs(C, w, h, v => v > .3), at2 = new Map(); for (let i = 0; i < n; i++) if (B.L[i] && by[i] > .02) at2.set(B.L[i], 0); for (const k of at2.keys()){ const c = B.B[k].n; at2.set(k, c < all * .012); } for (let i = 0; i < n; i++) if (at2.get(B.L[i])) C[i] = 0; J.cut = tidy(C); loose(); return gone;
+}
+/* feet with nothing under them: look just below for a base. It has to be a clear round one that the feet stand inside, so a handle, a desk or a finger is never taken for it */
+async function stand(){
+  const w = J.cw, h = J.ch, C = J.cut; let y1 = 0, y0 = h; for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (C[y * w + x] > .5){ y1 = y; if (y < y0) y0 = y; } const H = y1 - y0; if (H < 60 || y1 > h * .96) return 0;
+  let a = w, b = 0; for (let y = Math.round(y1 - H * .07); y <= y1; y++) for (let x = 0; x < w; x++) if (C[y * w + x] > .5){ if (x < a) a = x; if (x > b) b = x; }
+  let best = null; const said = []; for (const [u, v] of [[.5, .02], [.5, .06], [.2, .05], [.8, .05]]){ const X = a + (b - a) * u, Y = y1 + H * v; if (Y >= h - 3 || C[Math.round(Y) * w + Math.round(X)] > .5) continue; const R = await ringFrom([X, Y]); if (!R) continue;
+    const at = ringAt(R), m = up(R.z).map(v => sig(v)); let n = 0, over = 0, foot = 0, feet = 0, skin = 0, away = 0; const sk = J.skin || skinMap();
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++){ const i = y * w + x; if (m[i] > .1 && at(x, y)[0] > R.a * .12){ away++; m[i] = 0; } if (m[i] > .5){ n++; if (C[i] > .5) over++; if (sk[i] > .5) skin++; } if (C[i] > .5 && y > y1 - H * .07){ feet++; if (at(x, y)[0] < 1) foot++; } }
+    said.push([R.same, R.hit, foot / Math.max(1, feet), over / n, skin / n, R.a / H, R.b / R.a, away / n].map(v => +v.toFixed(2)));
+    if (((R.same > .9 && R.hit > .45 && foot > feet * .7 && skin < n * .3) || (R.same > .78 && R.hit > .55 && foot > feet * .95 && skin < n * .45 && R.b < R.a * .5)) && away < n * .35 && over < n * .5 && b - a < R.a * 2 && R.a < H * .9 && (!best || R.v > best.v)) best = Object.assign(R, { m }); }
+  J.dbg.under = said; if (!best) return 0; for (let i = 0; i < C.length; i++) C[i] = Math.max(C[i], Math.min(1, Math.max(0, (best.m[i] - .5) * 2.6 + .5))); J.cut = tidy(C); return 1;
+}
 async function lift(){
-  const p = new Float32Array(J.near.length); for (let i = 0; i < p.length; i++) p[i] = .75 * J.near[i] + .25 * J.far[i];
-  /* hands first. What is left of the rough shape is the model, and the hand is pointed at as "not this" */
-  J.dbg = {}; const F = await findHands(Float32Array.from(p, v => v > .4 ? 1 : 0)), hand = new Uint8Array(N * N); for (const h of F) for (let i = 0; i < hand.length; i++) if (h.z[i] > 0) hand[i] = 1; const H1 = F.length ? up(Float32Array.from(hand, v => v ? 1 : -1)) : null; if (H1) for (let i = 0; i < p.length; i++) if (H1[i] > 0) p[i] = 0; const not = F.map(h => [h.at[0] * 4 + 2, h.at[1] * 4 + 2, 0]);
-  const s = down(p), sure = Uint8Array.from(s, v => v > .8 ? 1 : 0), d = inside(sure, N, N), pts = [];
-  /* the middles of the parts it is surest of */
-  for (let n = 0; n < 6; n++){ let b = 0, at = -1; for (let i = 0; i < d.length; i++) if (d[i] > b){ b = d[i]; at = i; } if (at < 0 || b < 3) break; const x = at % N, y = (at - x) / N; pts.push([x * 4 + 2, y * 4 + 2, 1]); const r = Math.max(9, b * 1.5); for (let j = Math.max(0, y - r | 0); j < Math.min(N, y + r); j++) for (let q = Math.max(0, x - r | 0); q < Math.min(N, x + r); q++) d[j * N + q] = 0; }
-  let z = Float32Array.from(s, v => Math.max(-10, Math.min(10, Math.log((v + 1e-4) / (1 - v + 1e-4)) * 1.4))), best = null;
-  const want = Float32Array.from(s, v => v - .5);
-  for (let r = 0; r < 2; r++){ const m = await ask(pts.concat(not), z); m.forEach(x => { x.f = same(x.z, want); }); m.sort((a, b) => b.f + .3 * b.q - a.f - .3 * a.q); if (!best || m[0].f >= best.f - .02) best = m[0]; z = best.z.map(v => Math.max(-10, Math.min(10, v))); }
-  Object.assign(J.dbg, { pts, f:best.f, q:best.q, held:F.length });
-  /* agree on the shape: the finder has the better edge, the rough one knows what is model and what is not */
-  const e = crisp(best.z), cut = new Float32Array(e.length);
-  for (let i = 0; i < e.length; i++){ const r = p[i]; cut[i] = best.f > .6 ? (e[i] > .5 ? (r > .04 ? e[i] : 0) : (r > .93 ? Math.max(e[i], r) : e[i])) : r > .5 ? 1 : 0; }
-  J.cut = tidy(cut); J.p = p; T0('shape'); await patchUp(); T0('patched'); await seeThrough(); T0('gaps'); strangers(); await hands(); T0('hands'); if (J.mine){ for (let i = 0; i < J.cut.length; i++) if (!J.mine[i]) J.cut[i] = 0; if (J.tap) await alone(); /* loose bits in a crowd are somebody else's */ const B = blobs(J.cut, J.cw, J.ch, v => v > .5), top = Math.max(1, ...B.B.slice(1).map(b => b.n)); for (let i = 0; i < J.cut.length; i++) if (B.L[i] && B.B[B.L[i]].n < top * .15) J.cut[i] = 0; } else { await grow(); if (J.dbg.grown){ J.skin = null; await hands(); } } leftovers(); T0('grow'); if (J.keep){ /* inside the part already put right nothing changes. Beyond it, what belongs with it is followed */ const put = () => { for (let i = 0; i < J.cut.length; i++) if (J.keep[i] >= 0) J.cut[i] = J.keep[i]; }; put(); await grow(); put(); } J.cut = tidy(J.cut); J.keep = null; J.check = check(); J.near = J.far = J.p = null; grey();
+  const w = J.cw, h = J.ch, n = w * h; J.dbg = {}; const p = J.p = agree(), g = guided(grey(), p, w, h, 4, 3e-4), cut = new Float32Array(n);
+  for (let i = 0; i < n; i++){ const v = ((g[i] + p[i]) / 2 - .5) * 2.6 + .5; cut[i] = v < 0 ? 0 : v > 1 ? 1 : v; }
+  J.cut = tidy(cut); if (!J.mine && !J.keep) await guess(); T0('shape'); await patchUp(); gaps(); T0('patched'); await hands(); T0('hands'); if (!J.mine && !J.keep && (J.third || J.dbg.guess)) await grow(); T0('whole');
+  if (J.mine){ for (let i = 0; i < n; i++) if (!J.mine[i]) J.cut[i] = 0; if (J.tap) await alone(); const B = blobs(J.cut, w, h, v => v > .5), top = Math.max(1, ...B.B.slice(1).map(b => b.n)); for (let i = 0; i < n; i++) if (B.L[i] && B.B[B.L[i]].n < top * .15) J.cut[i] = 0; }
+  leftovers(); if (!J.keep) J.dbg.slivers = slivers(); loose(); if (!J.keep && !J.third) J.dbg.spikes = spikes98(J.pic, w, h, J.cut); T0('points');   /* the third look sees the points for itself */
+  if (J.keep) for (let i = 0; i < n; i++) if (J.keep[i] >= 0) J.cut[i] = J.keep[i];
+  const kept = J.keep; J.cut = tidy(J.cut); J.keep = null;
+  if (!J.mine && !kept) J.dbg.stand = await stand(); T0('stand');
+  if (!J.mine && !kept) { J.dbg.clutter = await clutter(); J.dbg.threads = threads(); if (J.dbg.clutter || J.dbg.threads) J.dbg.strays = strays(); } T0('clutter');
+  /* how sure of it the looks were: 1 is certain */
+  let on = 0, sure = 0; for (let i = 0; i < n; i++) if (J.cut[i] > .5){ on++; sure += Math.max(J.near[i], J.far[i], J.third ? J.third[i] : 0); } J.dbg.f = on ? sure / on : 0;
+  J.check = check(); J.near = J.far = J.third = J.p = null; grey();
 }
 /* pieces it was unsure of (a blurred gun, a plain plate): look at each one and decide */
 async function patchUp(){
-  const w = J.cw, h = J.ch, tried = new Uint8Array(N * N); let fig = 0; const n0 = down(J.cut); for (const v of n0) fig += v > .5 ? 1 : 0; const s = down(J.p);
+  const sk = down(J.skin || (J.skin = skinMap())), skinny = z => { let a = 0, b = 0; for (let i = 0; i < z.length; i++) if (z[i] > 0){ a++; if (sk[i] > .55) b++; } return b > a * .6; }, w = J.cw, h = J.ch, tried = new Uint8Array(N * N); let fig = 0; const n0 = down(J.cut); for (const v of n0) fig += v > .5 ? 1 : 0; const s = down(J.p);
   for (let t = 0; t < 12; t++){
-    const c = down(J.cut), miss = Uint8Array.from(s, (v, i) => v > .16 && c[i] < .4 && !tried[i] ? 1 : 0), d = inside(miss, N, N); let b = 0, at = -1; for (let i = 0; i < d.length; i++) if (d[i] > b){ b = d[i]; at = i; }
+    const c = down(J.cut), miss = Uint8Array.from(s, (v, i) => v > .27 && c[i] < .4 && !tried[i] ? 1 : 0), d = inside(miss, N, N); let b = 0, at = -1; for (let i = 0; i < d.length; i++) if (d[i] > b){ b = d[i]; at = i; }
     if (b < 3.2) break; const x = at % N, y = (at - x) / N; for (let q = Math.max(0, y - 4); q < Math.min(N, y + 5); q++) for (let z = Math.max(0, x - 4); z < Math.min(N, x + 5); z++) tried[q * N + z] = 1;
     const m = await ask([[x * 4 + 2, y * 4 + 2, 1]]); let win = null;
     for (const q of m){ let n = 0, sum = 0, out = 0, touch = 0; for (let i = 0; i < q.z.length; i++) if (q.z[i] > 0){ n++; sum += s[i]; if (s[i] < .05) out++; if (c[i] > .5 || (i % N && c[i - 1] > .5) || c[i + 1] > .5 || c[i - N] > .5 || c[i + N] > .5) touch++; }
-      if (n < 20 || n > fig * .8) continue; const mean = sum / n; if (mean > .22 && out / n < .2 && touch && q.q > .6){ const v = n * mean * mean; if (!win || v > win.v) win = { v, z:q.z }; } }
+      if (n < 20 || n > fig * .8) continue; const mean = sum / n; if (mean > .36 && out / n < .1 && touch && q.q > .7 && !skinny(q.z)){ const v = n * mean * mean; if (!win || v > win.v) win = { v, z:q.z }; } }
     if (win){ const e = crisp(win.z); if (!(reaches(e) && alien(e))) for (let i = 0; i < e.length; i++) if (e[i] > J.cut[i]) J.cut[i] = e[i]; for (let i = 0; i < N * N; i++) if (win.z[i] > 0) tried[i] = 1; }
   }
 }
@@ -193,11 +288,6 @@ function tintOf(f){ let a = 0, b = 0, n = 0; for (let i = 0; i < f.length; i += 
 const alien = f => { const a = tintOf(J.cut), b = tintOf(f); return b[2] > 60 && Math.hypot(a[0] - b[0], a[1] - b[1]) > .055; };
 /* fingers and stands always come in from the edge of the photo */
 const reaches = f => { const w = J.cw, h = J.ch; for (let y = 0; y < h; y += 3) if ((J.edge[0] && f[y * w + 2] > .5) || (J.edge[2] && f[y * w + w - 3] > .5)) return true; for (let x = 0; x < w; x += 3) if ((J.edge[1] && f[2 * w + x] > .5) || (J.edge[3] && f[(h - 3) * w + x] > .5)) return true; return false; };
-/* loose pieces at the edge of the photo in another colour: fingers */
-function strangers(){
-  const w = J.cw, h = J.ch, B = blobs(J.cut, w, h, v => v > .5); let big = 1; B.B.forEach((b, i) => { if (b && b.n > (B.B[big] || { n:0 }).n) big = i; }); if (!B.B[big]) return; const main = new Float32Array(w * h); for (let i = 0; i < main.length; i++) main[i] = B.L[i] === big ? 1 : 0; const a = tintOf(main);
-  B.B.forEach((b, i) => { if (!b || i === big || b.n < 40) return; const f = new Float32Array(w * h); for (let q = 0; q < f.length; q++) f[q] = B.L[q] === i ? 1 : 0; const t = tintOf(f), far = Math.hypot(a[0] - t[0], a[1] - t[1]), atEdge = (J.edge[0] && b.x0 < 4) || (J.edge[1] && b.y0 < 4) || (J.edge[2] && b.x1 > w - 5) || (J.edge[3] && b.y1 > h - 5); if (far > .05 || (atEdge && b.n < B.B[big].n * .25 && far > .03)) for (let q = 0; q < f.length; q++) if (f[q]) J.cut[q] = 0; });
-}
 /* ----- hands -----
    Most people hold the model up. A hand is skin-coloured, smooth, and always comes in from the edge of
    the picture, which a model hardly ever does. So: find skin, ask the finder for the whole outline of
@@ -211,41 +301,61 @@ function middles(m, w, h, n, least){ const o = [], k = m.slice(); for (let t = 0
 /* how much of the picture's edge a finder-size shape runs along */
 function rimOf(on, W, H){ let c = 0; for (let y = 0; y < H; y++){ if (on(y * N + 1)) c++; if (on(y * N + W - 2)) c++; } for (let x = 0; x < W; x++){ if (on(N + x)) c++; if (on((H - 2) * N + x)) c++; } return c; }
 /* every hand (or finger) that touches what is given, as finder-size shapes with a place to point at */
-async function findHands(of){
+async function findHands(of, p){
   const W = Math.ceil(J.cw / 4), H = Math.ceil(J.ch / 4), sk = down(J.skin || (J.skin = skinMap())), f = down(of), out = [], got = new Uint8Array(N * N); let all = 0; for (const v of f) all += v > .5 ? 1 : 0;
   /* skin inside the shape, or right beside it */
-  const near = boxBlur(Float32Array.from(f, v => v > .5 ? 1 : 0), N, N, 3), S = Uint8Array.from(sk, (v, i) => v > .55 ? 1 : 0), B = blobs(S, N, N, v => v), hits = new Float32Array(B.B.length); for (let i = 0; i < S.length; i++) if (S[i] && near[i] > .02) hits[B.L[i]]++;
-  const L = B.B.map((q, i) => q && { i, n:q.n, hit:hits[i] }).filter(q => q && q.n > Math.max(60, all * .01) && q.hit > 12).sort((a, b) => b.hit - a.hit).slice(0, 5); J.dbg.skin = L.length;
+  const near = boxBlur(Float32Array.from(f, v => v > .5 ? 1 : 0), N, N, 3), un = p && down(p.map((v, i) => of[i] > .5 && v < .8 ? 1 : 0)), at = new Float32Array(1e4), S = Uint8Array.from(sk, (v, i) => v > .55 ? 1 : 0), B = blobs(S, N, N, v => v), hits = new Float32Array(B.B.length); for (let i = 0; i < S.length; i++) if (S[i] && near[i] > .02){ hits[B.L[i]]++; if (un && un[i] > .3) at[B.L[i]]++; }
+  const L = B.B.map((q, i) => q && { i, n:q.n, hit:hits[i], x0:q.x0, y0:q.y0, x1:q.x1, y1:q.y1 }).filter(q => q && q.n > Math.max(60, all * .01) && q.hit > 20 && (!un || at[q.i] > 20 || (q.hit > 60 && (q.x0 < 2 || q.y0 < 2 || q.x1 > W - 3 || q.y1 > H - 3)))).sort((a, b) => b.hit - a.hit).slice(0, 5); J.dbg.skin = L.length;
   for (const q of L){ const m = new Uint8Array(N * N); for (let i = 0; i < m.length; i++) m[i] = B.L[i] === q.i && !got[i] ? 1 : 0; const P = middles(m, N, N, 4, 3.2); if (!P.length) continue; let win = null;
-    for (const pts of [P, P.slice(0, 1), P.slice(1, 2), P.slice(2, 3)]) if (pts.length) for (const x of await ask(pts.map(p => [p[0] * 4 + 2, p[1] * 4 + 2, 1]))){
+    for (const pts of [P, P.slice(0, 1), P.slice(1, 2), P.slice(2, 3)]) if (pts.length && !(win && win.ok)) for (const x of await ask(pts.map(p => [p[0] * 4 + 2, p[1] * 4 + 2, 1]))){
       let n = 0, skin = 0, a = 0, b = 0, plain = 0; for (let i = 0; i < x.z.length; i++){ const z = x.z[i]; if (z > 1) a++; if (z > -1) b++; if (z > 0){ n++; if (sk[i] > .4) skin++; else if (f[i] > .5) plain++; } } if (n < 40) continue; const pure = skin / n, st = a / b, rim = rimOf(i => x.z[i] > 0, W, H);
-      if (pure < .62 || rim < 7 || x.q < .7) continue; /* most of the model would go with it: that is not a hand */ if (plain > all * .3) continue; const v = x.q + .35 * st + .35 * pure + Math.min(.25, n / (W * H)); if (!win || v > win.v) win = { v, z:x.z, n, pure }; }
+      if (pure < .62 || rim < 7 || x.q < .7) continue; /* most of the model would go with it: that is not a hand */ if (plain > all * .3) continue; const v = x.q + .35 * st + .35 * pure + Math.min(.25, n / (W * H)); if (!win || v > win.v) win = { v, z:x.z, n, pure, ok:x.q > .88 && pure > .74 }; if (win.ok) break; }
     if (win){ out.push({ z:win.z, at:P[0] }); for (let i = 0; i < got.length; i++) if (win.z[i] > 0) got[i] = 1; } }
   J.dbg.hands = out.length; return out;
 }
 /* take hands away from the cut-out, along their own outline. Fingertips in front of the base leave a clean bite */
-async function hands(){
-  for (let round = 0; round < 2; round++){ const L = await findHands(J.cut); if (!L.length) return; const cur = Uint8Array.from(down(J.cut), v => v > .5 ? 1 : 0); let n = 0; for (const v of cur) n += v; const gone = new Uint8Array(N * N); let g = 0; for (const h of L) for (let i = 0; i < gone.length; i++) if (cur[i] && h.z[i] > 0 && !gone[i]){ gone[i] = 1; g++; }
-    if (!g || g > n * .97) return; for (const h of L){ const e = crisp(h.z); for (let i = 0; i < e.length; i++) if (e[i] > .02) J.cut[i] = Math.min(J.cut[i], 1 - e[i]); } J.held = (J.held || []).concat(L); if (g < n * .02) return; }
+async function hands(){ let busy = null;
+  for (let round = 0; round < 2; round++){ const L = await findHands(J.cut, J.p); if (!L.length) return; const cur = Uint8Array.from(down(J.cut), v => v > .5 ? 1 : 0); let n = 0; for (const v of cur) n += v; const gone = new Uint8Array(N * N); let g = 0; for (const h of L) for (let i = 0; i < gone.length; i++) if (cur[i] && h.z[i] > 0 && !gone[i]){ gone[i] = 1; g++; }
+    if (!g || g > n * .97) return; for (const h of L){ let a = 0, b = 0; for (let i = 0; i < cur.length; i++) if (h.z[i] > 0){ a++; b += cur[i]; } const e = crisp(h.z); if (b > a * .3){ const F = busy || (busy = inFocus().s); let c = 0, cs = 0, m = 0, ms = 0, sk = 0, k = 0; for (let i = 0; i < e.length; i++){ if (e[i] > .5){ k++; if (J.skin[i] > .55) sk++; } if (J.cut[i] > .5){ c++; cs += F[i]; if (e[i] > .5){ m++; ms += F[i]; } } } if (m && sk < k * .7 && ms / m > cs / c * .9) continue; } const whole = b > a * .7; for (let i = 0; i < e.length; i++) if (e[i] > .02 && (whole || !(J.p && J.p[i] > .8))) J.cut[i] = Math.min(J.cut[i], 1 - e[i]);  if (whole){ const by = boxBlur(e, J.cw, J.ch, 6), fat = thick(J.cut, J.cw, J.ch, 3); for (let i = 0; i < e.length; i++) if (by[i] > .1 && fat[i] < .5) J.cut[i] = 0; /* no thread left round where it was */ } } J.held = (J.held || []).concat(L); if (g < n * .02) return; }
 }
 /* slivers left where a finger was: loose, small, and right beside it */
-function leftovers(){ if (!J.held || !J.held.length) return; const w = J.cw, h = J.ch, B = blobs(J.cut, w, h, v => v > .3), big = Math.max(1, ...B.B.slice(1).map(b => b.n)), m = new Float32Array(N * N); for (const k of J.held) for (let i = 0; i < m.length; i++) if (k.z[i] > 0) m[i] = 1; const near = up(boxBlur(m, N, N, 3)), touch = new Set(); for (let i = 0; i < near.length; i++) if (B.L[i] && near[i] > .04) touch.add(B.L[i]); for (let i = 0; i < near.length; i++) if (touch.has(B.L[i]) && B.B[B.L[i]].n < big * .08) J.cut[i] = 0; }
-/* gaps you can see the background through */
-async function seeThrough(){
-  const w = J.cw, h = J.ch, Q = 12, key = i => (Math.min(Q - 1, J.pic[i * 3] * Q / 256 | 0) * Q + Math.min(Q - 1, J.pic[i * 3 + 1] * Q / 256 | 0)) * Q + Math.min(Q - 1, J.pic[i * 3 + 2] * Q / 256 | 0), In = new Float32Array(Q * Q * Q), Out = new Float32Array(Q * Q * Q), near = boxBlur(J.cut, w, h, 36); let a = 0, b = 0;
-  for (let i = 0; i < w * h; i++){ if (J.cut[i] > .9){ In[key(i)]++; a++; } else if (J.cut[i] < .05 && near[i] > .01){ Out[key(i)]++; b++; } } if (!b) return;
-  const like = new Float32Array(w * h); for (let i = 0; i < like.length; i++) if (J.cut[i] > .5){ const k = key(i), o = Out[k] / b, n = In[k] / a; like[i] = o > n * 2.5 ? 1 : 0; }
-  const soft = boxBlur(like, w, h, 2), B = blobs(soft, w, h, v => v > .7), L = B.B.map((q, i) => q && Object.assign({ i }, q)).filter(q => q && q.n > w * h * .00012).sort((x, y) => y.n - x.n).slice(0, 4);
-  for (const q of L){ const m = new Uint8Array(w * h); for (let y = q.y0; y <= q.y1; y++) for (let x = q.x0; x <= q.x1; x++) m[y * w + x] = B.L[y * w + x] === q.i ? 1 : 0; const d = inside(m, w, h); let f = 0, at = 0; for (let i = 0; i < d.length; i++) if (d[i] > f){ f = d[i]; at = i; } if (f < 4) continue;
-    const ms = await ask([[at % w, (at - at % w) / w, 1]]); let win = null; for (const s of ms){ const e = up(s.z); let hit = 0, n = 0; for (let i = 0; i < e.length; i++) if (e[i] > 0){ n++; if (like[i]) hit++; } if (n && n < q.n * 2.6 && hit / n > .62 && (!win || s.q > win.q)) win = { q:s.q, z:s.z }; }
-    if (win){ const e = crisp(win.z); J.gap = J.gap || new Uint8Array(w * h); for (let i = 0; i < e.length; i++){ J.cut[i] = Math.min(J.cut[i], 1 - e[i]); if (e[i] > .3) J.gap[i] = 1; } } }
+/* thin points the outline ran straight past: the spikes on a halo, a horn, a blade's tip. A point is let back in only when it is the paint of
+   what it grows from, with no edge where it was cut, stands out from what is behind it, gets thinner, and ends. rgb and cut (0 to 1) are w by h; cut is changed. Gives how many came back */
+function spikes98(rgb, w, h, cut, log){
+  const n = w * h, S = new Uint8Array(n); let y0 = h, y1 = 0, on = 0; for (let i = 0; i < n; i++) if (cut[i] > .5){ S[i] = 1; on++; const y = i / w | 0; if (y < y0) y0 = y; if (y > y1) y1 = y; } if (on < 4000) return 0; const D = Math.max(16, Math.min(150, Math.round((y1 - y0) * .13)));
+  /* how far outside, or inside, each dot is */
+  const go = (inside, far) => { const d = new Uint8Array(n).fill(255), q = new Int32Array(n); let a = 0, z = 0; for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++){ const i = y * w + x; if (S[i] !== inside && (S[i - 1] === inside || S[i + 1] === inside || S[i - w] === inside || S[i + w] === inside)){ d[i] = 0; q[z++] = i; } } while (a < z){ const i = q[a++], v = d[i] + 1, x = i % w; if (v > far) continue; for (const j of [x ? i - 1 : -1, x < w - 1 ? i + 1 : -1, i - w, i + w]) if (j >= 0 && j < n && S[j] === inside && d[j] === 255){ d[j] = v; q[z++] = j; } } return d; }, out = go(0, D + 1), inn = go(1, 12);
+  /* colour as seen: L, a, b, a little smoothed */
+  const LN = new Float32Array(256).map((_, i) => { i /= 255; return i > .04045 ? ((i + .055) / 1.055) ** 2.4 : i / 12.92; }), LAB = new Float32Array(n * 3), f = t => t > .008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116;
+  for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++){ const i = y * w + x; if (out[i] > D && S[i] === 0 && out[i] !== 255) continue; let r = 0, g = 0, b = 0; for (const [j, k] of [[i, 4], [i - 1, 2], [i + 1, 2], [i - w, 2], [i + w, 2]]){ r += LN[rgb[j * 3]] * k; g += LN[rgb[j * 3 + 1]] * k; b += LN[rgb[j * 3 + 2]] * k; } r /= 12; g /= 12; b /= 12; const X = f((.4124 * r + .3576 * g + .1805 * b) / .9505), Y = f(.2126 * r + .7152 * g + .0722 * b), Z = f((.0193 * r + .1192 * g + .9505 * b) / 1.089); LAB[i * 3] = 116 * Y - 16; LAB[i * 3 + 1] = 500 * (X - Y); LAB[i * 3 + 2] = 200 * (Y - Z); }
+  /* which paints are near here on the model, and which colours are near here behind it */
+  const P = new Float32Array(n), T = 28, NL = 12, NC = 18, CELLS = NL * NC * NC, cell = i => { const L = Math.max(1, Math.min(NL - 2, LAB[i * 3] / 9 | 0)), a = Math.max(1, Math.min(NC - 2, (LAB[i * 3 + 1] + 63) / 7 | 0)), b = Math.max(1, Math.min(NC - 2, (LAB[i * 3 + 2] + 63) / 7 | 0)); return (L * NC + a) * NC + b; }, A = new Float32Array(CELLS), B = new Float32Array(CELLS), at = new Int32Array(n).fill(-1); for (let i = 0; i < n; i++) if (S[i] || out[i] <= D) at[i] = cell(i);
+  const near = (H, c) => { let s = H[c] * 2; for (const d of [1, -1, NC, -NC, NC * NC, -NC * NC]) s += H[c + d]; return s; };
+  for (let ty = 0; ty < h; ty += T) for (let tx = 0; tx < w; tx += T){ let any = 0; for (let y = ty; y < Math.min(h, ty + T) && !any; y += 2) for (let x = tx; x < Math.min(w, tx + T); x += 2) if (out[y * w + x] <= D && !S[y * w + x]){ any = 1; break; } if (!any) continue; A.fill(0); B.fill(0); let na = 0, nb = 0; const cx = tx + T / 2, cy = ty + T / 2, R = Math.max(40, D * .8); for (let y = Math.max(1, cy - R | 0); y < Math.min(h - 1, cy + R); y += 2) for (let x = Math.max(1, cx - R | 0); x < Math.min(w - 1, cx + R); x += 2){ const i = y * w + x, c = at[i]; if (c < 0) continue; if (S[i]){ if (inn[i] > 1){ A[c]++; na++; } } else if (out[i] > 3){ B[c]++; nb++; } } if (na < 40 || nb < 40) continue;
+    for (let y = ty; y < Math.min(h, ty + T); y++) for (let x = tx; x < Math.min(w, tx + T); x++){ const i = y * w + x; if (S[i] || out[i] > D || at[i] < 0) continue; const a = near(A, at[i]) / na, b = near(B, at[i]) / nb; P[i] = a / (a + b + .004); } }
+  /* clumps of dots that look like the model, and touch it */
+  const M = new Uint8Array(n); for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++){ const i = y * w + x; if (S[i] || out[i] > D) continue; const v = (P[i] * 4 + P[i - 1] + P[i + 1] + P[i - w] + P[i + w] + (S[i - 1] + S[i + 1] + S[i - w] + S[i + w]) * .7) / 8; if (v > .5) M[i] = 1; }
+  const id = new Int32Array(n), q = new Int32Array(n); let count = 0, k = 0; const gap = (i, j) => Math.hypot((LAB[i * 3] - LAB[j * 3]) * .7, LAB[i * 3 + 1] - LAB[j * 3 + 1], LAB[i * 3 + 2] - LAB[j * 3 + 2]);
+  for (let s = 0; s < n; s++){ if (!M[s] || id[s]) continue; k++; let a = 0, z = 0, deep = 0, neck = 0, sx = 0; q[z++] = s; id[s] = k; let sure = 0; const len = new Uint32Array(D + 2); while (a < z){ const i = q[a++], x = i % w; len[out[i]]++; sure += P[i]; if (out[i] > deep) deep = out[i]; if (out[i] === 1) neck++; for (const j of [i - 1, i + 1, i - w, i + w]) if (j >= 0 && j < n && M[j] && !id[j]){ id[j] = k; q[z++] = j; } }
+    if (!neck || deep < 5 || z < 12) continue; const say = why => { if (log) log.push([why, q[0] % w, q[0] / w | 0, z, deep, neck]); };
+    if (deep >= D - 1){ say('goes on'); continue; } /* gets thinner: less of it further out */ let lo = 0, hi = 0; for (let d = 0; d <= deep; d++) if (d < (deep + 1) / 2) lo += len[d]; else hi += len[d]; const blunt = hi > lo * .8; if (z / (deep + 1) > (deep + 1) * 1.5){ say('too wide'); continue; }
+    /* its own edge against what is behind it, and the place where it was cut off */
+    let e = 0, ne = 0, sharp = 0, c = 0, nc = 0; for (let t = 0; t < z; t++){ const i = q[t], x = i % w, y = i / w | 0; if (x < 6 || y < 6 || x > w - 7 || y > h - 7) continue; for (const [dx, dy] of [[1, 0], [-1, 0], [0, 1], [0, -1]]){ const j = i + dx + dy * w; if (id[j] === k) continue; if (S[j]){ if (out[i] === 1){ const u = i + (dx + dy * w) * 4, v = i - (dx + dy * w) * 2; if (S[u] && (id[v] === k)){ c += gap(u, v); nc++; } } continue; } const u = j + (dx + dy * w) * 2, v = i - (dx + dy * w); if (S[u] || id[u] === k) continue; const g = gap(u, id[v] === k ? v : i); e += g; ne++; if (g > 9) sharp++; } }
+    e /= ne || 1; c /= nc || 1; if (blunt && (deep > 14 || e < 20 || sharp < ne * .85 || sure / z < .74)){ say('no point'); continue; } if (ne < 8 || e < 13 || sharp < ne * .6){ say('faint ' + e.toFixed(0) + ' ' + (sharp / ne).toFixed(2)); continue; } if (nc < 2 || c > e * 1.15 || sure / z < .66){ say('cut ' + c.toFixed(0) + ' of ' + e.toFixed(0) + ' sure ' + (sure / z).toFixed(2)); continue; }
+    say('YES ' + e.toFixed(0) + ' ' + c.toFixed(0) + ' sure ' + (sure / z).toFixed(2) + ' sharp ' + (sharp / ne).toFixed(2)); count++; for (let t = 0; t < z; t++) cut[q[t]] = 1; }
+  if (!count) return 0; /* the shaded side of a point that came back: the same thing, only less sure on its own */
+  { let a = 0, z = 0; const st = new Uint8Array(n); for (let i = 0; i < n; i++) if (cut[i] === 1 && !S[i] && id[i]){ q[z++] = i; } while (a < z){ const i = q[a++], x = i % w; if (st[i] >= 7) continue; for (const j of [i - 1, i + 1, i - w, i + w]) if (j >= 0 && j < n && !S[j] && cut[j] < 1 && out[j] <= D && P[j] > .17 && gap(i, j) < 9){ cut[j] = 1; st[j] = st[i] + 1; q[z++] = j; } } }
+  /* no pinholes in it */
+  for (let t = 0; t < 2; t++) for (let y = 2; y < h - 2; y++) for (let x = 2; x < w - 2; x++){ const i = y * w + x; if (S[i] || cut[i] === 1 || out[i] > D) continue; const u = j => cut[j] > .5 ? 1 : 0; if ((u(i - 1) || u(i - 2)) + (u(i + 1) || u(i + 2)) + (u(i - w) || u(i - 2 * w)) + (u(i + w) || u(i + 2 * w)) >= 3 && P[i] > .06 && (id[i - 1] || id[i + 1] || id[i - w] || id[i + w])) cut[i] = 1; }
+  /* a soft edge on what came back */ for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++){ const i = y * w + x; if (S[i] || cut[i] > .5 || cut[i] >= .45) continue; let v = 0; for (const j of [i - 1, i + 1, i - w, i + w]) if (cut[j] === 1 && !S[j]) v++; if (v) cut[i] = Math.max(cut[i], Math.min(.45, P[i] * .7)); } return count;
 }
+function leftovers(){ if (!J.held || !J.held.length) return; const w = J.cw, h = J.ch, B = blobs(J.cut, w, h, v => v > .3), big = Math.max(1, ...B.B.slice(1).map(b => b.n)), m = new Float32Array(N * N); for (const k of J.held) for (let i = 0; i < m.length; i++) if (k.z[i] > 0) m[i] = 1; const near = up(boxBlur(m, N, N, 3)), touch = new Set(); for (let i = 0; i < near.length; i++) if (B.L[i] && near[i] > .04) touch.add(B.L[i]); for (let i = 0; i < near.length; i++) if (touch.has(B.L[i]) && B.B[B.L[i]].n < big * .08) J.cut[i] = 0; }
 /* throw away specks, fill pinholes */
 function tidy(c, keep = .004){
   const w = J.cw, h = J.ch, a = blobs(c, w, h, v => v > .5), big = Math.max(1, ...a.B.slice(1).map(b => b.n)); for (let i = 0; i < c.length; i++) if (a.L[i] && a.B[a.L[i]].n < big * keep) c[i] = 0; else if (!a.L[i] && c[i] > .02 && c[i] <= .5){ /* soft edge: keep only beside something solid */ const x = i % w; let by = 0; for (let q = -2; q <= 2 && !by; q++) for (let v = -2; v <= 2; v++) if (c[i + q * w + v] > .5){ by = 1; break; } if (!by) c[i] = 0; } else if (!a.L[i] && c[i] <= .02) c[i] = 0;
   /* pinholes, and small gaps wholly inside the model that nothing says are really gaps */
   const b = blobs(c, w, h, v => v <= .5), sum = new Float32Array(b.B.length); for (let i = 0; i < c.length; i++) if (b.L[i]) sum[b.L[i]] += J.p ? J.p[i] : 0;
-  const fill = b.B.map((q, i) => q && (q.n < 60 || (q.n < big * .012 && q.x0 > 0 && q.y0 > 0 && q.x1 < w - 1 && q.y1 < h - 1 && sum[i] / q.n > .2) || (q.n < big * .05 && q.x0 > 0 && q.y0 > 0 && q.x1 < w - 1 && q.y1 < h - 1 && sum[i] / q.n > .55))); for (let i = 0; i < c.length; i++) if (fill[b.L[i]] && !(J.gap && J.gap[i])) c[i] = 1;
+  const fill = b.B.map((q, i) => q && ((q.n < 60 && sum[i] / q.n > .3) || q.n < 14 || (q.n < big * .012 && q.x0 > 0 && q.y0 > 0 && q.x1 < w - 1 && q.y1 < h - 1 && sum[i] / q.n > .42) || (q.n < big * .05 && q.x0 > 0 && q.y0 > 0 && q.x1 < w - 1 && q.y1 < h - 1 && sum[i] / q.n > .55))); for (let i = 0; i < c.length; i++) if (fill[b.L[i]] && !(J.gap && J.gap[i])) c[i] = 1;
   /* well inside the outline the model is solid, however blurred the photo is there */
   const d = inside(Uint8Array.from(c, v => v > .5 ? 1 : 0), w, h); for (let i = 0; i < c.length; i++) if (d[i] > 7) c[i] = 1;
   return c;
@@ -309,8 +419,8 @@ function tight(){ const w = J.cw, h = J.ch, c = [0, 0, 0, 0], on = i => J.cut[i]
 function wider(){ const t = tight(); if (!t.some(Boolean)) return null; const c = J.crop, d = Math.round(Math.max(c.w, c.h) * .38), W = J.size[0], H = J.size[1], x = t[0] ? Math.max(0, c.x - d) : c.x, y = t[1] ? Math.max(0, c.y - d) : c.y, X = t[2] ? Math.min(W, c.x + c.w + d) : c.x + c.w, Y = t[3] ? Math.min(H, c.y + c.h + d) : c.y + c.h; return { x:x + J.off[0], y:y + J.off[1], w:X - x, h:Y - y }; }
 /* the photo stops part way down the base: where the rest of it would be. Looked for once for each cut-out, at half size to be quick */
 function ringSelf(){
-  if (!J.edge[3]) return null; const w = J.cw >> 1, h = J.ch >> 1, m = resize(J.cut, J.cw, J.ch, 1, w, h), g = resize(grey(), J.cw, J.ch, 1, w, h), R = cutOffBase(m, w, h, g, 1); J.dbg.self = R && [R.s, R.hit, R.seen, R.sides[0], R.sides[1], R.a / h].map(v => +v.toFixed(2)); if (!R || !ringSure(R)) return null;
-  return { cx:R.cx * 2, cy:R.cy * 2, a:R.a * 2, b:R.b * 2, h:R.h * 2, t:0, cut:1 };
+  if (!J.edge[3]) return null; const w = J.cw >> 1, h = J.ch >> 1, m = resize(J.cut, J.cw, J.ch, 1, w, h), g = resize(grey(), J.cw, J.ch, 1, w, h), F = cutOffBase(m, w, h, g, 1), G = cutOffBase(m, w, h, g, 1, 1), R = G && G.s > 20 && Math.abs(G.t) < .4 && ringSure(G) && (!F || G.s > F.s + 4) ? G : F; J.dbg.self = R && [R.s, R.hit, R.seen, R.sides[0], R.sides[1], R.a / h].map(v => +v.toFixed(2)); if (!R || !ringSure(R)) return null;
+  return { cx:R.cx * 2, cy:R.cy * 2, a:R.a * 2, b:R.b * 2, h:R.h * 2, t:R.t, cut:1 };
 }
 const result = () => ({ ring:ringSelf(), w:J.cw, h:J.ch, crop:{ x:J.crop.x + J.off[0], y:J.crop.y + J.off[1], w:J.crop.w, h:J.crop.h }, cut:bytes(J.cut), edge:J.edge.map(v => v ? 1 : 0), wider:wider(), check:J.check, dbg:Object.assign({ times:times.join(', '), shot:J.shot }, J.dbg) });
 
@@ -342,13 +452,13 @@ async function fresh(pts, live){
   return { z:best.z, said:P };
 }
 /* change what is there: only where the finger went, and what belongs with it */
-async function change(pts, add){
+async function change(pts, add, tap){
   const P = pick(pts, 5).map(([x, y]) => [x, y, add ? 1 : 0]), said = R.said.concat(P).slice(-28), cur = R.small, b = trail(pts, 1.3, N, N, .25), c = limit(); let bn = 0; for (let i = 0; i < b.length; i++){ if (c && c[i] < .3) b[i] = 0; bn += b[i]; }
   const mark = z => { const d = new Uint8Array(N * N); let hit = 0, n = 0; for (let i = 0; i < d.length; i++){ const on = z[i] > 0; d[i] = add ? (on && !cur[i] ? 1 : 0) : (cur[i] && !on ? 1 : 0); if (d[i]){ n++; if (b[i]) hit++; } } return { d, hit:bn ? hit / bn : 0, n }; };
-  const size = cur.reduce((a, v) => a + v, 0); let z = (await offers(said, Float32Array.from(cur, v => v ? 6 : -6)))[0].z, D = mark(z), piece = false;
+  const size = cur.reduce((a, v) => a + v, 0); let z = tap ? null : (await offers(said, Float32Array.from(cur, v => v ? 6 : -6)))[0].z, D = tap ? { hit:0, n:0 } : mark(z), piece = false;
   const most = add ? Math.max(400, size * 1.6) : size * .42; if (D.hit < .4 || D.n > most){ /* it did not follow, or went too far: use just the piece under the finger */
     const m = await offers(P.map(p => [p[0], p[1], 1])); let top = -99; piece = true; D = { d:new Uint8Array(N * N), n:0 };
-    for (const x of m){ const d = new Uint8Array(N * N); let n = 0; for (let i = 0; i < d.length; i++){ d[i] = x.z[i] > 0 && (add ? !cur[i] : cur[i]) ? 1 : 0; n += d[i]; } if (!add && n > size * .5) continue; const v = worth(x, .08, 8) - (n > .5 * size ? .8 : 0); if (v > top){ top = v; z = x.z; D = { d, n }; } } }
+    for (const x of m){ const d = new Uint8Array(N * N); let n = 0; for (let i = 0; i < d.length; i++){ d[i] = x.z[i] > 0 && (add ? !cur[i] : cur[i]) ? 1 : 0; n += d[i]; } if (!add && n > size * (tap ? .3 : .5)) continue; const v = tap ? (x.q < .8 || n < 12 || n > size * .6 || n < x.n * .6 || x.share > .3 ? -9 + x.q : Math.round(x.q * 12) / 12 + n / size) : worth(x, .08, 8) - (n > .5 * size ? .8 : 0); if (v > top){ top = v; z = x.z; D = { d, n }; } } }
   /* taking off: the thing under the finger, whole, and nothing else. If what would go is a good deal more than
      that thing, the thing alone goes */
   if (!add && !piece && bn){ let win = null; for (const x of await offers(P.map(p => [p[0], p[1], 1]))){ let n = 0, hit = 0, all = 0; const d = new Uint8Array(N * N); for (let i = 0; i < d.length; i++) if (x.z[i] > 0){ all++; if (cur[i]){ d[i] = 1; n++; if (b[i]) hit++; } } let on = 0; for (let i = 0; i < b.length; i++) if (b[i] && cur[i]) on++; if (!on || hit / on < .7 || x.q < .82 || x.st < .75 || n > size * .42) continue; const v = x.q + .4 * x.st + .25 * Math.min(1, n / Math.max(1, D.n)); if (!win || v > win.v) win = { v, z:x.z, d, n }; }
@@ -373,7 +483,8 @@ function other(){ if (!R || !R.alts || R.alts.length < 2) return null; R.alt = (
 async function rub(a){
   const G = J.geo; if (a.what === 'part' || (R && R.what === 'part' && !a.what)){ a.pts = a.pts.map(([x, y]) => [(x - G.ox) * G.bw / G.W + G.x0, (y - G.oy) * G.bh / G.H + G.y0]); if (a.map) a.mask = offMap(a.map).map(v => v * 255); if (a.brush) a.brush *= G.bw / G.W; }
   if (a.what !== undefined && (!R || a.start)) { R = { what:a.what, full:a.mask ? Float32Array.from(a.mask, v => v / 255) : null, said:a.said || [] }; if (R.full){ const s = down(R.full); R.small = Uint8Array.from(s, v => v > .5 ? 1 : 0); } }
-  const o = a.mode === 'new' || !R.full ? await fresh(a.pts, a.live) : await change(a.pts, a.mode === 'add'); o.brush = a.brush;
+  if (a.near && R.what === 'cut' && R.full){ const s = boxBlur(Float32Array.from(trail(a.pts, a.near, J.cw, J.ch, 1)), J.cw, J.ch, 1); for (let i = 0; i < s.length; i++) R.full[i] = a.mode === 'off' ? Math.min(R.full[i], 1 - s[i]) : Math.max(R.full[i], s[i]); R.small = Uint8Array.from(down(R.full), v => v > .5 ? 1 : 0); J.cut = Float32Array.from(R.full); return shape(); }
+  const o = a.mode === 'new' || !R.full ? await fresh(a.pts, a.live) : await change(a.pts, a.mode === 'add', a.tap); o.brush = a.brush;
   if (a.live){ const v = new Uint8Array(N * N); if (o.where) for (let i = 0; i < v.length; i++) v[i] = o.small[i] ? 255 : 0; else for (let i = 0; i < v.length; i++) v[i] = 255 * sig(o.z[i] * 1.5); return { live:v, geo:R.what === 'part' ? G : null, cw:J.cw, ch:J.ch }; }
   settle(o, a.pts);
   if (R.what === 'cut'){ if (o.where && !o.add){ /* crumbs of what was taken off go with it: loose, small, and right where it was */ const w = J.cw, h = J.ch, f = R.full, near = boxBlur(resize(Float32Array.from(o.where), N, N, 1, w, h, 0, 0, w / 4, h / 4), w, h, 12), B = blobs(f, w, h, v => v > .08), big = Math.max(1, ...B.B.slice(1).map(b => b.n)), at = new Set(); for (let i = 0; i < f.length; i++) if (B.L[i] && near[i] > .02) at.add(B.L[i]); for (let i = 0; i < f.length; i++) if (at.has(B.L[i]) && B.B[B.L[i]].n < big * .05) f[i] = 0; tidy(f); const t = down(f); R.small = Uint8Array.from(t, v => v > .5 ? 1 : 0); }
@@ -395,15 +506,38 @@ async function ringFrom(at, half, seen){
     const m = fit(up(q.z).map(v => sig(v))), R = ringOn(m, w, h, g, end, cut); if (!R) continue; for (const k of ['cx', 'cy', 'a', 'b', 'h']) R[k] *= f; J.dbg.ring.push([n, +q.q.toFixed(2), +R.same.toFixed(2), +R.hit.toFixed(2)]); const v = R.same + .25 * R.hit + .15 * q.q; if (!best || v > best.v) best = Object.assign(R, { v, z:q.z }); }
   return best && best.same > .55 ? best : null;
 }
+/* a rim painted the colour of skin, or of the desk, is left out of the shape with the fingers. If a plain band of one colour runs along
+   under the flat of the base, and stops sharply at the same depth all the way round, it is the rim: it goes back in */
+function rimUnder97(R, m){
+  if (!R || R.h > R.a * .1) return 0; const w = J.cw, h = J.ch, P = J.pic, c = Math.cos(R.t), s = Math.sin(R.t), n = 57, far = Math.round(R.a * .62);
+  const lab = (x, y) => { let r = 0, g = 0, b = 0, m = 0; for (let j = -1; j < 2; j++) for (let i = -1; i < 2; i++){ const X = Math.round(x) + i, Y = Math.round(y) + j; if (X < 0 || Y < 0 || X >= w || Y >= h) continue; const q = (Y * w + X) * 3; r += lin[P[q] | 0]; g += lin[P[q + 1] | 0]; b += lin[P[q + 2] | 0]; m++; } if (!m) return null; r /= m; g /= m; b /= m; const f = v => Math.cbrt(Math.max(0, v)), X = f((.4124 * r + .3576 * g + .1805 * b) / .9505), Y = f(.2126 * r + .7152 * g + .0722 * b), Z = f((.0193 * r + .1192 * g + .9505 * b) / 1.089); return [116 * Y - 16, 500 * (X - Y), 200 * (Y - Z)]; };
+  const gap = (p, q) => Math.hypot((p[0] - q[0]) * .55, p[1] - q[1], p[2] - q[2]), at = (k, d) => { const f = Math.PI * (.07 + .86 * k / (n - 1)), u = R.a * 1.01 * Math.cos(f), v = R.b * 1.01 * Math.sin(f), g = 1 + .05 * d / far; return [R.cx + (u * c - v * s) * g, R.cy + u * s + v * c + d]; };
+  const C = []; for (let k = 0; k < n; k++){ const L = [6, 8, 10, 12].map(d => lab(...at(k, d))).filter(Boolean); C.push(L.length === 4 ? [0, 1, 2].map(j => L.reduce((a, v) => a + v[j], 0) / 4) : null); }
+  let mid = null, most = 0; for (const p of C){ if (!p) continue; const z = C.filter(q => q && gap(p, q) < 9).length; if (z > most){ most = z; mid = p; } } if (!mid || most < n * .42) return 0;
+  /* it is the same all along, but not the same as the flat above it */
+  let up = 0, all = 0; for (let k = 0; k < n; k++){ if (!C[k] || gap(C[k], mid) > 9) continue; const q = lab(...at(k, -9)); if (q){ all++; if (gap(q, mid) > 8) up++; } } if (up < all * .7) return 0;
+  const D = []; for (let k = 0; k < n; k++){ if (!C[k] || gap(C[k], mid) > 9) continue; let run = C[k].slice(), out = 0; for (let d = 12; d < far; d++){ const q = lab(...at(k, d)); if (!q) break; if (gap(q, run) > 11){ if (++out > 2){ const e = lab(...at(k, d + 1)), i = lab(...at(k, d - 6)); if (e && i && gap(e, i) > 13) D.push(d - 2); break; } } else { out = 0; run = run.map((v, j) => v * .9 + q[j] * .1); } } }
+  if (D.length < 7) return 0; D.sort((a, b) => a - b); let best = 0, dep = 0; for (const d of D){ const z = D.filter(q => Math.abs(q - d) < Math.max(4, d * .16)).length; if (z > best){ best = z; dep = d; } } const near = D.filter(q => Math.abs(q - dep) < Math.max(4, dep * .16)); if (best < D.length * .5 || best < 7 || dep < R.a * .06) return 0; dep = near[near.length >> 1];
+  /* the ring now stands on the bottom of the rim, and what can be seen of the rim is part of the shape */
+  const old = Object.assign({}, R); R.cy += dep; R.h += dep; R.a *= 1.03; R.b *= 1.03; const inn = ringAt(R), good = C.map(q => q && gap(q, mid) < 9 ? q : null), like = new Uint8Array(w * h), y0 = Math.max(0, Math.floor(old.cy - old.h - 4)); let put = 0;
+  for (let y = y0; y < h; y++) for (let x = 0; x < w; x++){ const i = y * w + x; if (J.cut[i] > .5 || inn(x, y)[0] >= 0 || y < old.cy - old.h + (Math.abs(x - old.cx) < old.a * .9 ? old.b * .2 : 0)) continue; const f = Math.atan2((-(x - old.cx) * s + (y - old.cy) * c) / old.b, ((x - old.cx) * c + (y - old.cy) * s) / old.a) / Math.PI, k = Math.max(0, Math.min(n - 1, Math.round((f - .07) / .86 * (n - 1)))); let e = null; for (let z = 0; z < n && !e; z++) e = good[k - z] || good[k + z]; const q = lab(x, y); if (q && Math.hypot(q[0] - e[0], q[1] - e[1], q[2] - e[2]) < 13) like[i] = 1; }
+  /* not right beside a finger: its edge is a little of both */
+  for (let y = y0; y < h; y++) for (let x = 0; x < w; x++){ const i = y * w + x; if (!like[i]) continue; let ok = 1; for (const [a, b] of [[-5, 0], [5, 0], [0, -5], [0, 5], [-4, -4], [4, 4], [-4, 4], [4, -4]]){ const X = x + a, Y = y + b; if (X < 0 || X >= w || Y >= h || Y < y0) continue; const z = Y * w + X; if (!like[z] && J.cut[z] <= .5 && inn(X, Y)[0] < 0){ ok = 0; break; } } if (ok) like[i] = 2; }
+  for (let i = 0; i < like.length; i++) if (like[i] === 2){ J.cut[i] = 1; m[i] = 255; put++; }
+  if (!put) return 0;
+  /* close the thin line between the flat and the rim */
+  for (let x = 0; x < w; x++) for (let y = y0; y < h - 1; y++){ if (J.cut[y * w + x] <= .5 || J.cut[(y + 1) * w + x] > .5) continue; for (let d = 2; d < 9 && y + d < h; d++) if (like[(y + d) * w + x] === 2){ for (let e = 1; e < d; e++){ J.cut[(y + e) * w + x] = 1; m[(y + e) * w + x] = 255; } break; } }
+  J.cut = tidy(J.cut); return dep;
+}
 /* the base without being asked: a few places along the foot of the cut-out, and the surest answer. mask: which dots the finder calls base */
 async function baseSelf(){
   const w = J.cw, h = J.ch, on = (x, y) => J.cut[y * w + x] > .5; let x0 = w, x1 = 0, y0 = h, y1 = 0; for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (on(x, y)){ if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } if (y1 - y0 < 40) return null;
   const P = [], H = y1 - y0; for (const f of [.035, .09]){ const y = Math.round(y1 - H * f), L = []; let s = -1; for (let x = x0; x <= x1 + 1; x++){ const q = x <= x1 && on(x, y); if (q && s < 0) s = x; if (!q && s >= 0){ L.push([x - s, s]); s = -1; } } L.sort((a, b) => b[0] - a[0]); if (!L.length) continue; const [n, q] = L[0]; P.push([q + n / 2, y]); if (f > .05 && n > H * .2) P.push([q + n * .2, y], [q + n * .8, y]); }
   let best = null; const said = [], half = {}, seen = []; for (const p of P){ const R = await ringFrom(p, half, seen); if (!R) continue; said.push([p.map(Math.round), +R.same.toFixed(2), +R.hit.toFixed(2)]); if (!best || R.v > best.v) best = R; if (best.same > .955) break; }
-  if (!best) return null; const m = bytes(up(best.z).map(v => sig(v))), at = ringAt(best), sk = J.skin || skinMap(); let both = 0, any = 0, gone = 0, skin = 0, ring = 0;
+  if (!best) return null; const m = bytes(up(best.z).map(v => sig(v))), keep = J.cut.slice(), rim = rimUnder97(best, m), at = ringAt(best), sk = J.skin || skinMap(); let both = 0, any = 0, gone = 0, skin = 0, ring = 0;
   /* the same again, but only where something can be seen: a finger over the edge is not held against it. gone: how much of the ring is hidden, and how much of that is skin */
   for (let y = 0; y < h; y += 2) for (let x = 0; x < w; x += 2){ const i = y * w + x, q = at(x, y), r = q[0] < 0; if (r) ring++; if (J.cut[i] > .5){ const p = m[i] > 127; if (r && !p && q[1] < 0) continue; if (p && r) both++; if (p || r) any++; } else if (r){ gone++; if (sk[i] > .5) skin++; } }
-  return { like:both / Math.max(1, any), gone:gone / Math.max(1, ring), skin:skin / Math.max(1, gone), ring:{ cx:best.cx, cy:best.cy, a:best.a, b:best.b, h:best.h, t:best.t }, same:best.same, hit:best.hit, sides:best.sides, s:best.s, mask:m, said };
+  const cut = rim ? bytes(J.cut) : null; J.cut = keep; return { like:both / Math.max(1, any), gone:gone / Math.max(1, ring), skin:skin / Math.max(1, gone), ring:{ cx:best.cx, cy:best.cy, a:best.a, b:best.b, h:best.h, t:best.t }, same:best.same, hit:best.hit, sides:best.sides, s:best.s, mask:m, said, rim, cut };
 }
 /* what is outside the ring and belongs to a handle or a stand goes. Below the widest line that is everything; above it the finder says what is miniature */
 async function offHandle(R){
@@ -495,11 +629,51 @@ function paintedAlready(col, w, h, M){
 }
 /* where it ended up in the Studio's picture, and its last outline */
 function place(a, quiet){ const z = Z; if (!z) return; z.geo = a.geo; z.cut = a.cut; for (const k of z.A){ delete k.a; delete k.s; } const G = z.geo, [w, h] = mapSize(G.bw, G.bh), c = Float32Array.from(z.cut); z.Q = [w, h]; z.S = Uint8Array.from(resize(c, z.cw, z.ch, 1, w, h, G.x0, G.y0, G.bw, G.bh), v => v > 127 ? 1 : 0); z.al = a.al || z.al;
-  const p = resize(z.rgba, z.w, z.h, 4, G.W, G.H, G.x0 / z.k, G.y0 / z.k, G.bw / z.k, G.bh / z.k), g = new Float32Array(G.W * G.H); z.E = null; for (let c = 0; c < 3; c++){ for (let i = 0; i < g.length; i++) g[i] = p[i * 4 + c] / 255; const e = edgeMap(g, G.W, G.H); if (!z.E) z.E = e; else for (let i = 0; i < e.length; i++) if (e[i] > z.E[i]) z.E[i] = e[i]; if (a.grey) break; } z.col = null; if (!a.grey){ const w = G.W >> 1, h = G.H >> 1, q = resize(p, G.W, G.H, 4, w, h); z.col = new Float32Array(w * h * 3); for (let i = 0; i < w * h; i++) for (let c = 0; c < 3; c++) z.col[i * 3 + c] = lin[Math.max(0, Math.min(255, Math.round(q[i * 4 + c])))]; } if (!quiet && z.set) tell(); }
-function tell(){ const z = Z; if (!z.geo || !z.A.length) return; const t = performance.now(), G = z.geo, r = piecesOf(z.A, { x:G.x0, y:G.y0, w:G.bw, h:G.bh }, z.S, z.Q[0], z.Q[1], z.E, G.W, G.H, i => z.al[(((i / G.W | 0) + G.oy) * OW + i % G.W + G.ox)] > 0), o = new Uint8Array(OW * OH); for (let y = 0; y < G.H; y++) o.set(r.map.subarray(y * G.W, y * G.W + G.W), (y + G.oy) * OW + G.ox);
+  const p = resize(z.rgba, z.w, z.h, 4, G.W, G.H, G.x0 / z.k, G.y0 / z.k, G.bw / z.k, G.bh / z.k), g = new Float32Array(G.W * G.H); z.E = null; for (let c = 0; c < 3; c++){ for (let i = 0; i < g.length; i++) g[i] = p[i * 4 + c] / 255; const e = edgeMap(g, G.W, G.H); if (!z.E) z.E = e; else for (let i = 0; i < e.length; i++) if (e[i] > z.E[i]) z.E[i] = e[i]; if (a.grey) break; } z.col = z.full = null; if (!a.grey){ z.full = Uint8ClampedArray.from(p); const w = G.W >> 1, h = G.H >> 1, q = resize(p, G.W, G.H, 4, w, h); z.col = new Float32Array(w * h * 3); for (let i = 0; i < w * h; i++) for (let c = 0; c < 3; c++) z.col[i * 3 + c] = lin[Math.max(0, Math.min(255, Math.round(q[i * 4 + c])))]; } if (!quiet && z.set) tell(); }
+/* a painted one: a piece is cut wherever the paint changes inside it, so straps, cuffs and grips come away from what they are wrapped round.
+   First the few paints the whole model is made of, then which of them each dot is. Light and shade do not count: hue does, and whether there is any colour at all.
+   M: the pieces, C: the colours (rgba), both W by H. Gives a new map, or null when nothing changes */
+function paint97(M, C, W, H, o){
+  o = Object.assign({ far:13, min:.0002, thin:3.6, r:2, most:250, soft:10.5 }, o); const N = W * H, LN = new Float32Array(256).map((_, i) => { i /= 255; return i > .04045 ? ((i + .055) / 1.055) ** 2.4 : i / 12.92; }), CB = new Float32Array(4097).map((_, i) => { i /= 4096; return i > .008856 ? Math.cbrt(i) : 7.787 * i + 16 / 116; });
+  let x0 = W, y0 = H, x1 = 0, y1 = 0, all = 0; for (let y = 3; y < H - 3; y++) for (let x = 3, i = y * W + 3; x < W - 3; x++, i++) if (M[i]){ all++; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; } if (all < 4000) return null; const w = x1 - x0 + 1, h = y1 - y0 + 1, n = w * h, m = new Uint8Array(n); for (let y = 0; y < h; y++) m.set(M.subarray((y + y0) * W + x0, (y + y0) * W + x0 + w), y * w);
+  /* each dot as paint: which way its hue points, how much colour there is, and, where there is none, how light it is. S: how sure */
+  const E = [0, 1, 2].map(() => new Float32Array(n)), S = new Float32Array(n);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++){ const q = y * w + x, v = m[q]; if (!v) continue; const i = (y + y0) * W + x + x0; let r = 0, g = 0, b = 0, k = 0; for (let e = -1; e <= 1; e++) for (let u = -1; u <= 1; u++){ const j = i + e * W + u; if (M[j] !== v) continue; const f = e && u ? 1 : e || u ? 2 : 4; r += LN[C[j * 4]] * f; g += LN[C[j * 4 + 1]] * f; b += LN[C[j * 4 + 2]] * f; k += f; } r /= k; g /= k; b /= k;
+    const X = CB[Math.min(4096, (.4124 * r + .3576 * g + .1805 * b) / .9505 * 4096 | 0)], Y = CB[Math.min(4096, (.2126 * r + .7152 * g + .0722 * b) * 4096 | 0)], Z = CB[Math.min(4096, (.0193 * r + .1192 * g + .9505 * b) / 1.089 * 4096 | 0)], L = 116 * Y - 16, a = 500 * (X - Y), d = 200 * (Y - Z), c = Math.hypot(a, d) + 1e-6, s = Math.max(0, Math.min(1, (c * 46 / (L + 14) - 5) / 11)), t = s * s * (3 - 2 * s);
+    E[0][q] = t * 28 * a / c; E[1][q] = t * 28 * d / c; E[2][q] = L * .26 * (1 - .75 * t); S[q] = Math.max(.03, Math.min(1, (L - 4) / 16)); }
+  /* the paints: a spread of dots, gathered into clumps, and clumps that are the same paint put together */
+  const pts = [], skip = Math.max(1, Math.round(all / 7000)); let z = 0; for (let y = 3; y < h - 3; y++) for (let x = 3; x < w - 3; x++){ const q = y * w + x, v = m[q]; if (v && S[q] > .3 && m[q - 3] === v && m[q + 3] === v && m[q - 3 * w] === v && m[q + 3 * w] === v && ++z % skip === 0) pts.push(q); } if (pts.length < 200) return null;
+  const gap = (p, q) => (p[0] - q[0]) ** 2 + (p[1] - q[1]) ** 2 + (p[2] - q[2]) ** 2, at = q => [E[0][q], E[1][q], E[2][q]], K = [at(pts[pts.length >> 1])], D = pts.map(q => gap(at(q), K[0])); while (K.length < 20){ /* the next one is far from the rest, but not a stray: the middle of the far ones nearest to it */ let b = 0, i = 0; D.forEach((d, j) => { if (d > b){ b = d; i = j; } }); if (b < 40) break; const c = at(pts[i]); K.push(c); pts.forEach((q, j) => { const d = gap(at(q), c); if (d < D[j]) D[j] = d; }); }
+  let G = []; for (let t = 0; t < 12; t++){ const s = K.map(() => [0, 0, 0, 0]); for (const q of pts){ const p = at(q); let b = 1e9, i = 0; K.forEach((c, j) => { const d = gap(p, c); if (d < b){ b = d; i = j; } }); const f = S[q]; for (let c = 0; c < 3; c++) s[i][c] += p[c] * f; s[i][3] += f; } s.forEach((v, i) => { if (v[3]) K[i] = [v[0] / v[3], v[1] / v[3], v[2] / v[3]]; }); G = s; }
+  let P = K.map((c, i) => ({ c, n:G[i][3] })).filter(p => p.n > pts.length * .0012); for (;;){ let b = o.far * o.far, i = -1, j = 0; for (let p = 0; p < P.length; p++) for (let q = p + 1; q < P.length; q++){ const d = gap(P[p].c, P[q].c); if (d < b){ b = d; i = p; j = q; } } if (i < 0) break; const p = P[i], q = P[j], s = p.n + q.n; p.c = p.c.map((v, k) => (v * p.n + q.c[k] * q.n) / s); p.n = s; P.splice(j, 1); } if (P.length < 2) return null;
+  /* each dot takes the paint that suits it and its neighbours in the same piece. A dot in deep shade says little, so its neighbours decide */
+  const lab = new Uint8Array(n), low = new Float32Array(n).fill(1e9), cap = (o.far * 1.6) ** 2, V = new Float32Array(n), T = new Float32Array(n), Q = new Float32Array(n), R = o.r;
+  P.forEach((p, k) => { for (let q = 0; q < n; q++) if (m[q]) V[q] = Math.min(cap, (E[0][q] - p.c[0]) ** 2 + (E[1][q] - p.c[1]) ** 2 + (E[2][q] - p.c[2]) ** 2) * S[q];
+    for (let t = 0; t < 2; t++){ const a = t ? Q : V, d = t ? V : Q, st = t ? w : 1; for (let y = 0; y < h; y++) for (let x = 0; x < w; x++){ const q = y * w + x, v = m[q]; if (!v) continue; let s = a[q], c = 1; for (let e = 1; e <= R; e++){ const i = q - e * st; if ((t ? y : x) < e || m[i] !== v) break; s += a[i]; c++; } for (let e = 1; e <= R; e++){ const i = q + e * st; if ((t ? h - y : w - x) <= e || m[i] !== v) break; s += a[i]; c++; } d[q] = s / c; } }
+    for (let q = 0; q < n; q++) if (m[q] && V[q] < low[q]){ low[q] = V[q]; lab[q] = k + 1; } });
+  /* one paint in one piece, all joined up: a new piece. Crumbs, and slivers that are all side and no middle, go back to what they run along */
+  let L; for (let t = 0; t < 6; t++){ L = clumps(); let gone = 0; const to = new Map(); L.B.forEach((b, k) => { if (!b) return; const thick = 2 * b.n / Math.max(1, b.rim); if ((b.n >= all * o.min * (t ? 1 : .35) && thick >= o.thin * (t ? 1 : .6)) || !b.e.size) return; let c = 0, q = 0; for (const [j, v] of b.e){ const s = v * (L.B[j].n > b.n ? 4 : 1); if (s > c){ c = s; q = j; } } if (q){ to.set(k, L.B[q].l); gone++; } }); if (!gone) break; for (let q = 0; q < n; q++){ const l = to.get(L.id[q]); if (l) lab[q] = l; } }
+  function clumps(){ const id = new Int32Array(n), B = [null], q = new Int32Array(n); for (let s = 0; s < n; s++){ if (id[s] || !m[s]) continue; const k = B.length, v = m[s], l = lab[s]; let a = 0, z = 0; q[z++] = s; id[s] = k; while (a < z){ const p = q[a++], x = p % w; for (const i of [x ? p - 1 : -1, x < w - 1 ? p + 1 : -1, p - w, p + w]) if (i >= 0 && i < n && !id[i] && m[i] === v && lab[i] === l){ id[i] = k; q[z++] = i; } } B.push({ n:z, l, m:v, rim:0, e:new Map() }); }
+    const touch = (p, i) => { const a = id[p], b = id[i]; if (a === b) return; if (a) B[a].rim++; if (b) B[b].rim++; if (a && b && B[a].m === B[b].m){ B[a].e.set(b, (B[a].e.get(b) || 0) + 1); B[b].e.set(a, (B[b].e.get(a) || 0) + 1); } }; for (let y = 0; y < h; y++) for (let x = 0; x < w; x++){ const p = y * w + x; if (x < w - 1) touch(p, p + 1); if (y < h - 1) touch(p, p + w); } return { id, B }; }
+  /* paint stops at an edge, shade fades. Two clumps with no real edge between them are one paint after all */
+  L = clumps(); const up = L.B.map((_, i) => i), top = k => { while (up[k] !== k) k = up[k] = up[up[k]]; return k; }; { const J = new Map(), id = L.id, B = L.B, d = 3; const see = (p, i, e) => { const a = id[p], b = id[i]; if (a === b || !a || !b || B[a].m !== B[b].m) return; let u = p, v = i; for (let k = 0; k < d && id[u - e] === a; k++) u -= e; for (let k = 0; k < d && id[v + e] === b; k++) v += e; const key = a < b ? a * 65536 + b : b * 65536 + a, f = Math.min(S[u], S[v]); let j = J.get(key); if (!j) J.set(key, j = [0, 0, 0, a < b ? a : b, a < b ? b : a]); const g = Math.hypot(E[0][u] - E[0][v], E[1][u] - E[1][v], E[2][u] - E[2][v]); j[0] += g * f; j[1] += f; j[2]++; };
+    for (let y = 1; y < h - 1; y++) for (let x = 1; x < w - 1; x++){ const p = y * w + x; if (id[p]){ see(p, p + 1, 1); see(p, p + w, w); } } for (const [g, f, c, a, b] of J.values()) if (f / c < .12 || g / f < o.soft) up[top(b)] = top(a); for (let q = 0; q < n; q++) if (L.id[q]) L.id[q] = top(L.id[q]); const m2 = L.B.map(() => 0); for (let q = 0; q < n; q++) m2[L.id[q]]++; L.B.forEach((b, i) => { if (b) b.n = m2[i]; }); }
+const live = L.B.map((b, k) => k).slice(1).filter(k => up[k] === k).sort((a, b) => L.B[b].n - L.B[a].n); if (live.length > o.most) return paint97(M, C, W, H, Object.assign({}, o, { far:o.far * 1.15, min:o.min * 1.5 })); const no = new Uint8Array(L.B.length); live.forEach((k, i) => { no[k] = i + 1; }); const out = new Uint8Array(N); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) out[(y + y0) * W + x + x0] = no[L.id[y * w + x]]; for (let i = 0; i < N; i++) if (M[i] && !out[i]) out[i] = out[Math.max(y0, Math.min(y1, i / W | 0)) * W + Math.max(x0, Math.min(x1, i % W))]; return { map:out, n:live.length, paints:P };
+}
+
+/* painted already? Then its own paints say where one part stops and the next starts. Each old piece that was cut stays known as a bigger thing */
+function oldOf(z, r, G){
+  const w = G.W >> 1, h = G.H >> 1, m = new Uint8Array(w * h); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) m[y * w + x] = r.map[y * 2 * G.W + x * 2]; let old = paintedAlready(z.col, w, h, m); z.log.push('colour jump ' + (paintedAlready.v || 0).toFixed(3));
+  const p = z.full && paint97(r.map, z.full, G.W, G.H); z.full = null; if (!p) return old; if (old < .6 && many97(p.paints)) old = .6; z.log.push('paints ' + p.paints.length + ', pieces ' + r.n + ' to ' + p.n); if (old < .3) return old;
+  const kids = Array.from({ length:r.n + 1 }, () => new Set()); for (let i = 0; i < p.map.length; i++) if (p.map[i]) kids[r.map[i]].add(p.map[i]); const size = new Uint32Array(p.n + 1); for (const v of p.map) size[v]++; const seen = new Set(), all = r.groups.map(g => g.flatMap(k => [...kids[k]])).concat(kids.map(k => [...k])).filter(g => g.length > 1 && !seen.has(g.sort((a, b) => a - b).join()) && seen.add(g.join()));
+  r.groups = all.map(g => [g, g.reduce((t, k) => t + size[k], 0)]).sort((a, b) => a[1] - b[1]).map(g => g[0]); r.map = p.map; r.n = p.n; return old;
+}
+/* two real colours or more, each a fair bit of the model: that is paint, not the light in the room */
+function many97(P){ const all = P.reduce((t, p) => t + p.n, 0), C = P.filter(p => Math.hypot(p.c[0], p.c[1]) > 14 && p.n > all * .007); return C.some((p, i) => C.some((q, j) => j > i && (Math.hypot(p.c[0] - q.c[0], p.c[1] - q.c[1]) > 16 || p.c[0] * q.c[0] + p.c[1] * q.c[1] < .87 * Math.hypot(p.c[0], p.c[1]) * Math.hypot(q.c[0], q.c[1])))); }
+function tell(){ const z = Z; if (!z.geo || !z.A.length) return; const t = performance.now(), G = z.geo, r = piecesOf(z.A, { x:G.x0, y:G.y0, w:G.bw, h:G.bh }, z.S, z.Q[0], z.Q[1], z.E, G.W, G.H, i => z.al[(((i / G.W | 0) + G.oy) * OW + i % G.W + G.ox)] > 0), o = new Uint8Array(OW * OH); const old = z.done && z.col ? oldOf(z, r, G) : 0; for (let y = 0; y < G.H; y++) o.set(r.map.subarray(y * G.W, y * G.W + G.W), (y + G.oy) * OW + G.ox);
   /* what was drawn in below the photo belongs with the base it carries on from */
   { const end = Math.floor((z.ch - G.y0) * G.H / G.bh) + G.oy - 4; if (G.y0 + G.bh > z.ch + 2 && end > 12){ const n = new Map(); for (let y = end - 10; y < end; y++) for (let x = 0; x < OW; x++){ const v = o[y * OW + x]; if (v) n.set(v, (n.get(v) || 0) + 1); } const top = [...n].sort((p, q) => q[1] - p[1])[0]; if (top) for (let i = end * OW; i < o.length; i++) o[i] = z.al[i] > 0 ? top[0] : 0; } }
-  let old = 0; if (z.done && z.col){ const w = G.W >> 1, h = G.H >> 1, m = new Uint8Array(w * h); for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) m[y * w + x] = r.map[y * 2 * G.W + x * 2]; old = paintedAlready(z.col, w, h, m); z.log.push('colour jump ' + (paintedAlready.v || 0).toFixed(3)); } postMessage({ stage:'pieces', old, map:o, n:r.n, groups:r.groups, part:z.part(), done:z.done ? 1 : 0, ms:Math.round(performance.now() - t) }, [o.buffer]); }
+  postMessage({ stage:'pieces', old, map:o, n:r.n, groups:r.groups, part:z.part(), done:z.done ? 1 : 0, ms:Math.round(performance.now() - t) }, [o.buffer]); }
 
 const bufs = o => [...new Set(Object.values(o).concat(Object.values(o.src || {})).filter(v => v && v.buffer).map(v => v.buffer))];
 /* one thing at a time, in the order asked. (To stop, the page closes this copy.) */

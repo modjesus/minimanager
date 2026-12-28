@@ -4,8 +4,8 @@
 
    CACHE must change on every release. If it does not, browsers keep serving
    the old index.html and the release is invisible. */
-const CACHE = 'minimanager-v094-front';
-/* v089: the tools for your own miniature (18 MB) stay put from one release to the next.
+const CACHE = 'minimanager-v096';
+/* v089: the tools for your own miniature (47 MB) stay put from one release to the next.
    Change this name only when the big files in own/ change. The small ones (engine.js, base.js)
    carry a number after their name instead. */
 const OWN = 'mm-own-1';
@@ -26,6 +26,7 @@ self.addEventListener('activate', e => {
   e.waitUntil((async () => {
     const keys = await caches.keys();
     await Promise.all(keys.filter(k => k !== CACHE && k !== OWN).map(k => caches.delete(k)));
+    /* v096: replaced by see-1.bin and see-2.bin */ (await caches.open(OWN)).delete('/own/cut.bin.gz');
     await self.clients.claim();
   })());
 });
@@ -44,7 +45,8 @@ self.addEventListener('fetch', e => {
     e.respondWith((async () => {
       const cached = await caches.match(page);
       const net = (async () => {
-        const fresh = await fetch(req);
+        /* v095: past the browser's own ten minute memory, which could put an old page back in the stored copy */
+        const fresh = await fetch(new Request(req, { cache:'no-cache' }));
         /* a server error or a hotel sign-in page is never kept as the app */
         if (!fresh.ok || fresh.redirected) return cached || fresh;
         const c = await caches.open(CACHE);
