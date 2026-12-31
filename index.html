@@ -75,7 +75,7 @@ header nav a:not(.btn):hover{color:var(--gold)}
 section{padding:clamp(4.5rem,9vw,8.5rem) var(--gut)}
 .wrap{max-width:78rem;margin-inline:auto}
 .five{padding-bottom:0;overflow:hidden;text-align:center}
-.five h2,.five .lead{margin-inline:auto}.five .lead{margin-top:1.25rem}
+.five h2,.five .lead{margin-inline:auto}.five .lead{margin-top:1.25rem}.five .lead+.lead{margin-top:.875rem}
 .five img{width:min(100%,78rem);margin:clamp(2rem,5vw,4rem) auto 0}
 .shelf{height:.875rem;margin:-1.5rem calc(var(--gut)*-1) 0;background:linear-gradient(180deg,#3A2A1D,#20160F);box-shadow:0 1.5rem 3rem rgba(0,0,0,.4);position:relative;z-index:-1}
 .yours{background:var(--deep)}
@@ -154,6 +154,7 @@ footer p{max-width:62rem}
  .five img{width:150%;max-width:none;margin-left:-25%}
  .also{grid-template-columns:1fr 1fr}
  .pile .shots{order:2}
+ .match .two>div{display:contents}.match .two>*,.match .two>div>*{margin:0}.match .two{gap:1.25rem}.match .pick{margin-top:.75rem}.match .tab{order:1}.match .more{order:2}
 }
 @media (max-width:360px){.fig{height:24rem}h1{font-size:2.5rem}.pot{width:2.75rem;height:2.75rem}.pots{gap:0}}
 @media (max-width:560px){.also{grid-template-columns:1fr;gap:1.5rem}.pot{width:2.875rem;height:2.875rem}.pots{gap:.25rem}.five img{width:200%;margin-left:-50%}.brand{font-size:1.5rem}}
@@ -203,6 +204,7 @@ footer p{max-width:62rem}
 <section class="five">
   <h2>Five miniatures to try colours on</h2>
   <p class="lead">Pick a paint for each part, shuffle until something works, or start from a photo you like. Contrast paint, metals, varnish and rust each look different, as they do on a real model.</p>
+  <p class="lead">Stuck between two? Put them side by side in one picture and ask your friends. Send a scheme as a link and they see every paint in it, with nothing to install.</p>
   <img src="/site/five.webp" width="1800" height="630" loading="lazy" alt="Five painted miniatures in a row: a green armoured ranger, a red robed arcanist, a blue knight, a green horned brute and a purple hooded cultist">
   <div class="shelf"></div>
 </section>
@@ -251,7 +253,7 @@ footer p{max-width:62rem}
       <h2>Get through the pile</h2>
       <p class="lead">Every unit has a stage, from still in the box to finished. The workbench opens on what is next, with the recipe you used on it last time, so you can sit down and start.</p>
     </div>
-    <div class="shots"><img src="/site/s-home.webp" width="780" height="1688" loading="lazy" alt="The Workbench: a unit called Gate wardens with four models at basecoat and six finished"><img src="/site/s-army.webp" width="780" height="1688" loading="lazy" alt="An army page: 55 per cent finished, with photos of two units"></div>
+    <div class="shots"><img src="/site/s-bench.webp" width="780" height="1688" loading="lazy" alt="The Workbench: a unit called Gate wardens with four models at basecoat and six finished"><img src="/site/s-army.webp" width="780" height="1688" loading="lazy" alt="An army page: 55 per cent finished, with photos of two units"></div>
   </div>
   <dl class="wrap also">
     <div><dt>Do I own this?</dt><dd>Check your shelf from the shop, before you buy a third pot of black.</dd></div>
@@ -284,7 +286,7 @@ footer p{max-width:62rem}
 </section>
 </main>
 <footer><div class="wrap">
-  <nav aria-label="More"><a href="/app/">Open the app</a><a href="/paints/">Citadel paints</a><a href="/paint-conversion-chart/">Paint conversion chart</a><a href="/recipes/">Painting recipes</a><a href="/privacy/">Privacy</a><a href="#questions">Questions</a></nav>
+  <nav aria-label="More"><a href="/app/">Open the app</a><a href="/paints/">Citadel paints</a><a href="/paint-conversion-chart/">Paint conversion chart</a><a href="/recipes/">Painting recipes</a><a href="/privacy/">Privacy</a><a href="/terms/">Terms</a><a href="#questions">Questions</a><a href="mailto:hello@minimanager.co.uk">Contact</a></nav>
   <p>MiniManager is an independent app. It is not made or endorsed by any paint or miniature maker, and paint, game and faction names belong to their owners. Matches are estimates from the colours makers publish; real paint can differ. Paint catalogue data from <a href="https://github.com/PauloSalum/paint-equivalents">paint-equivalents</a>, derived from <a href="https://github.com/Arcturus5404/miniature-paints">miniature-paints</a>, MIT licence, &copy; 2022 Rick Fleuren.</p>
   <p>&copy; 2026 MiniManager</p>
 </div></footer>

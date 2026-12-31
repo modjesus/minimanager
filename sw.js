@@ -4,7 +4,7 @@
 
    CACHE must change on every release. If it does not, browsers keep serving
    the old index.html and the release is invisible. */
-const CACHE = 'minimanager-v097';
+const CACHE = 'minimanager-v102';
 /* v089: the tools for your own miniature (47 MB) stay put from one release to the next.
    Change this name only when the big files in own/ change. The small ones (engine.js, base.js)
    carry a number after their name instead. */
@@ -76,7 +76,7 @@ self.addEventListener('fetch', e => {
     if (hit) return hit;
     const res = await fetch(req);
     if (res && res.ok && res.type === 'basic'){
-      const c = await caches.open(/\/own\//.test(url.pathname) ? OWN : CACHE);
+      const c = await caches.open(/^\/(own|pen|dep|hon)\//.test(url.pathname) ? OWN : CACHE);
       c.put(req, res.clone()).catch(() => {});
     }
     return res;

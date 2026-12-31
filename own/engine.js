@@ -451,6 +451,12 @@ async function fresh(pts, live){
     const L = [], see = x => { if (x.n > 20 && worth(x, .5, 4) > .55 && !L.some(y => same(y.z, x.z) > .82)) L.push(x); }; see(best); const w = x => worth(x, .35, 3); for (const x of m.concat(cand).sort((a, b) => w(b) - w(a))) see(x); R.alts = L.slice(0, 4).map(x => x.z); R.alt = 0; if (R.alts[0] !== best.z) R.alts.unshift(best.z); }
   return { z:best.z, said:P };
 }
+/* does this shape take in the miniature itself? Its base, or the middle of it straight above the base */
+function core99(cur, z){
+  let y1 = 0, y0 = N; for (let i = 0; i < cur.length; i++) if (cur[i]){ const y = i / N | 0; if (y > y1) y1 = y; if (y < y0) y0 = y; } const H = y1 - y0 + 1; let f = 0, g = 0, sx = 0, hit = 0, all = 0;
+  for (let y = Math.ceil(y1 - H * .1); y <= y1; y++) for (let x = 0; x < N; x++){ const i = y * N + x; if (cur[i]){ f++; sx += x; if (z[i] > 0) g++; } } const c = Math.round(sx / Math.max(1, f));
+  for (const k of [.16, .24, .32, .4]) for (let q = -2; q <= 2; q++){ const i = Math.round(y1 - H * k) * N + c + q; if (cur[i]){ all++; if (z[i] > 0) hit++; } } return g > f * .12 || hit > all * .3;
+}
 /* change what is there: only where the finger went, and what belongs with it */
 async function change(pts, add, tap){
   const P = pick(pts, 5).map(([x, y]) => [x, y, add ? 1 : 0]), said = R.said.concat(P).slice(-28), cur = R.small, b = trail(pts, 1.3, N, N, .25), c = limit(); let bn = 0; for (let i = 0; i < b.length; i++){ if (c && c[i] < .3) b[i] = 0; bn += b[i]; }
@@ -458,7 +464,8 @@ async function change(pts, add, tap){
   const size = cur.reduce((a, v) => a + v, 0); let z = tap ? null : (await offers(said, Float32Array.from(cur, v => v ? 6 : -6)))[0].z, D = tap ? { hit:0, n:0 } : mark(z), piece = false;
   const most = add ? Math.max(400, size * 1.6) : size * .42; if (D.hit < .4 || D.n > most){ /* it did not follow, or went too far: use just the piece under the finger */
     const m = await offers(P.map(p => [p[0], p[1], 1])); let top = -99; piece = true; D = { d:new Uint8Array(N * N), n:0 };
-    for (const x of m){ const d = new Uint8Array(N * N); let n = 0; for (let i = 0; i < d.length; i++){ d[i] = x.z[i] > 0 && (add ? !cur[i] : cur[i]) ? 1 : 0; n += d[i]; } if (!add && n > size * (tap ? .3 : .5)) continue; const v = tap ? (x.q < .8 || n < 12 || n > size * .6 || n < x.n * .6 || x.share > .3 ? -9 + x.q : Math.round(x.q * 12) / 12 + n / size) : worth(x, .08, 8) - (n > .5 * size ? .8 : 0); if (v > top){ top = v; z = x.z; D = { d, n }; } } }
+    for (const x of m){ const d = new Uint8Array(N * N); let n = 0; for (let i = 0; i < d.length; i++){ d[i] = x.z[i] > 0 && (add ? !cur[i] : cur[i]) ? 1 : 0; n += d[i]; } if (!add && n > size * (tap ? (core99(cur, x.z) ? .3 : .7) : .5)) continue; const v = tap && !add && n > size * .3 ? (x.q >= .9 && x.st > .75 ? 1 + n / size : -9) : tap ? (x.q < .8 || n < 12 || n > size * .6 || n < x.n * .6 || x.share > .3 ? -9 + x.q : Math.round(x.q * 12) / 12 + n / size) : worth(x, .08, 8) - (n > .5 * size ? .8 : 0); if (v > top){ top = v; z = x.z; D = { d, n }; } } }
+  if (!z) return null;   /* nothing there that can go without the miniature going too */
   /* taking off: the thing under the finger, whole, and nothing else. If what would go is a good deal more than
      that thing, the thing alone goes */
   if (!add && !piece && bn){ let win = null; for (const x of await offers(P.map(p => [p[0], p[1], 1]))){ let n = 0, hit = 0, all = 0; const d = new Uint8Array(N * N); for (let i = 0; i < d.length; i++) if (x.z[i] > 0){ all++; if (cur[i]){ d[i] = 1; n++; if (b[i]) hit++; } } let on = 0; for (let i = 0; i < b.length; i++) if (b[i] && cur[i]) on++; if (!on || hit / on < .7 || x.q < .82 || x.st < .75 || n > size * .42) continue; const v = x.q + .4 * x.st + .25 * Math.min(1, n / Math.max(1, D.n)); if (!win || v > win.v) win = { v, z:x.z, d, n }; }
@@ -480,14 +487,20 @@ function settle(o, pts){
 const shape = () => ({ more:R.alts ? R.alts.length : 0, mask:R.what === 'part' ? onMap(R.full) : bytes(R.full), said:R.said, n:R.small.reduce((a, v) => a + v, 0) / (R.fig || 1) });
 /* step to the next answer */
 function other(){ if (!R || !R.alts || R.alts.length < 2) return null; R.alt = (R.alt + 1) % R.alts.length; R.full = null; settle({ z:R.alts[R.alt], said:R.said }, null); return Object.assign(shape(), { alt:R.alt, of:R.alts.length }); }
+/* a line no wider than three dots, right along the edge of what was just taken off, is that thing's own outline */
+function hairs99(f, near, w, h){
+  const on = Float32Array.from(f, (v, i) => v > .3 && near[i] > .004 ? 1 : 0), wide = boxBlur(thick(Float32Array.from(f, v => v > .3 ? 1 : 0), w, h, 2), w, h, 1), L = blobs(on.map((v, i) => v && wide[i] < .12 ? 1 : 0), w, h, v => v), edge = new Float64Array(L.B.length);
+  for (let i = 0; i < on.length; i++) if (L.L[i] && near[i] > .06) edge[L.L[i]]++;
+  for (let i = 0; i < on.length; i++){ const b = L.L[i]; if (b && edge[b] > L.B[b].n * .6) f[i] = 0; }
+}
 async function rub(a){
   const G = J.geo; if (a.what === 'part' || (R && R.what === 'part' && !a.what)){ a.pts = a.pts.map(([x, y]) => [(x - G.ox) * G.bw / G.W + G.x0, (y - G.oy) * G.bh / G.H + G.y0]); if (a.map) a.mask = offMap(a.map).map(v => v * 255); if (a.brush) a.brush *= G.bw / G.W; }
   if (a.what !== undefined && (!R || a.start)) { R = { what:a.what, full:a.mask ? Float32Array.from(a.mask, v => v / 255) : null, said:a.said || [] }; if (R.full){ const s = down(R.full); R.small = Uint8Array.from(s, v => v > .5 ? 1 : 0); } }
   if (a.near && R.what === 'cut' && R.full){ const s = boxBlur(Float32Array.from(trail(a.pts, a.near, J.cw, J.ch, 1)), J.cw, J.ch, 1); for (let i = 0; i < s.length; i++) R.full[i] = a.mode === 'off' ? Math.min(R.full[i], 1 - s[i]) : Math.max(R.full[i], s[i]); R.small = Uint8Array.from(down(R.full), v => v > .5 ? 1 : 0); J.cut = Float32Array.from(R.full); return shape(); }
-  const o = a.mode === 'new' || !R.full ? await fresh(a.pts, a.live) : await change(a.pts, a.mode === 'add', a.tap); o.brush = a.brush;
+  const o = a.mode === 'new' || !R.full ? await fresh(a.pts, a.live) : await change(a.pts, a.mode === 'add', a.tap); if (!o) return Object.assign(shape(), { same:1 }); o.brush = a.brush;
   if (a.live){ const v = new Uint8Array(N * N); if (o.where) for (let i = 0; i < v.length; i++) v[i] = o.small[i] ? 255 : 0; else for (let i = 0; i < v.length; i++) v[i] = 255 * sig(o.z[i] * 1.5); return { live:v, geo:R.what === 'part' ? G : null, cw:J.cw, ch:J.ch }; }
   settle(o, a.pts);
-  if (R.what === 'cut'){ if (o.where && !o.add){ /* crumbs of what was taken off go with it: loose, small, and right where it was */ const w = J.cw, h = J.ch, f = R.full, near = boxBlur(resize(Float32Array.from(o.where), N, N, 1, w, h, 0, 0, w / 4, h / 4), w, h, 12), B = blobs(f, w, h, v => v > .08), big = Math.max(1, ...B.B.slice(1).map(b => b.n)), at = new Set(); for (let i = 0; i < f.length; i++) if (B.L[i] && near[i] > .02) at.add(B.L[i]); for (let i = 0; i < f.length; i++) if (at.has(B.L[i]) && B.B[B.L[i]].n < big * .05) f[i] = 0; tidy(f); const t = down(f); R.small = Uint8Array.from(t, v => v > .5 ? 1 : 0); }
+  if (R.what === 'cut'){ if (o.where && !o.add){ /* crumbs of what was taken off go with it: loose, small, and right where it was */ const w = J.cw, h = J.ch, f = R.full, near = boxBlur(resize(Float32Array.from(o.where), N, N, 1, w, h, 0, 0, w / 4, h / 4), w, h, 12), B = blobs(f, w, h, v => v > .08), big = Math.max(1, ...B.B.slice(1).map(b => b.n)), at = new Set(); for (let i = 0; i < f.length; i++) if (B.L[i] && near[i] > .02) at.add(B.L[i]); for (let i = 0; i < f.length; i++) if (at.has(B.L[i]) && B.B[B.L[i]].n < big * .05) f[i] = 0; hairs99(f, near, w, h); tidy(f); const t = down(f); R.small = Uint8Array.from(t, v => v > .5 ? 1 : 0); }
     J.cut = Float32Array.from(R.full); } return shape();
 }
 
